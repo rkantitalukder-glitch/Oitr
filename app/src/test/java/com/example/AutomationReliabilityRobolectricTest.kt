@@ -1070,23 +1070,44 @@ class AutomationReliabilityRobolectricTest {
                 url = waterfallUrl,
                 step = com.example.model.AutomationStep.OPEN_META,
                 museOtpCompleted = false,
-                waitlistHandled = false
+                waitlistHandled = false,
+                inMuseOrLater = false
+            )
+        )
+        assertFalse(
+            com.example.automation.WebViewAutomationEngine.shouldBlockAuthWaterfallNavigation(
+                url = waitlistRedirectUrl,
+                step = com.example.model.AutomationStep.CLICK_LOGIN,
+                museOtpCompleted = false,
+                waitlistHandled = false,
+                inMuseOrLater = false
+            )
+        )
+        assertFalse(
+            com.example.automation.WebViewAutomationEngine.shouldBlockAuthWaterfallNavigation(
+                url = waitlistRedirectUrl,
+                step = com.example.model.AutomationStep.MANUAL_CAPTCHA,
+                museOtpCompleted = false,
+                waitlistHandled = false,
+                inMuseOrLater = false
             )
         )
         assertTrue(
             com.example.automation.WebViewAutomationEngine.shouldBlockAuthWaterfallNavigation(
                 url = waitlistRedirectUrl,
-                step = com.example.model.AutomationStep.OPEN_META,
+                step = com.example.model.AutomationStep.MUSE_OTP_REDIRECT,
                 museOtpCompleted = false,
-                waitlistHandled = false
+                waitlistHandled = false,
+                inMuseOrLater = true
             )
         )
         assertTrue(
             com.example.automation.WebViewAutomationEngine.shouldBlockAuthWaterfallNavigation(
                 url = waterfallUrl,
-                step = com.example.model.AutomationStep.MUSE_OTP_REDIRECT,
+                step = com.example.model.AutomationStep.MANUAL_CAPTCHA,
                 museOtpCompleted = false,
-                waitlistHandled = false
+                waitlistHandled = false,
+                inMuseOrLater = true
             )
         )
         assertTrue(
@@ -1094,7 +1115,8 @@ class AutomationReliabilityRobolectricTest {
                 url = waterfallUrl,
                 step = com.example.model.AutomationStep.JOIN_WAITLIST_CHECK,
                 museOtpCompleted = false,
-                waitlistHandled = true
+                waitlistHandled = true,
+                inMuseOrLater = true
             )
         )
 

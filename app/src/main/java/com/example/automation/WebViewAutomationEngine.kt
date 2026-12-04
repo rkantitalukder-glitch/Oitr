@@ -258,6 +258,9 @@ class WebViewAutomationEngine(
     @Volatile
     private var currentCycleWaitlistHandled: Boolean = false
 
+    @Volatile
+    private var currentCycleInMuseOrLater: Boolean = false
+
     private val proxyAuthLock = Any()
 
     private fun isUsableWebView(wv: WebView?): Boolean =
@@ -691,6 +694,29 @@ class WebViewAutomationEngine(
             return false
         }
 
+        private val POST_WAITLIST_ACCOUNTS_CENTER_STEPS = setOf(
+            AutomationStep.JOIN_WAITLIST_CHECK,
+            AutomationStep.OPEN_2FA_URL,
+            AutomationStep.CLICK_GET_STARTED,
+            AutomationStep.CLICK_SMS_WHATSAPP,
+            AutomationStep.CLICK_CONTINUE_2FA,
+            AutomationStep.FILL_PHONE_2FA,
+            AutomationStep.CLICK_NEXT_2FA,
+            AutomationStep.OPEN_CONTACT_POINTS,
+            AutomationStep.CLICK_ADD_CONTACT,
+            AutomationStep.CLICK_ADD_MOBILE,
+            AutomationStep.FILL_PHONE_CONTACT,
+            AutomationStep.SETUP_AUTH_APP_2FA,
+            AutomationStep.VERIFY_AUTH_APP_2FA,
+            AutomationStep.CLICK_EMAIL_CONTACT,
+            AutomationStep.CLICK_DELETE_EMAIL_OPTION,
+            AutomationStep.CONFIRM_DELETE_EMAIL,
+            AutomationStep.RELOGIN_AFTER_DELETE,
+            AutomationStep.SAVE_CREDENTIALS
+        )
+
+        private val MUSE_AND_LATER_STEPS = setOf(AutomationStep.MUSE_OTP_REDIRECT) + POST_WAITLIST_ACCOUNTS_CENTER_STEPS
+
         fun isBlockedAuthWaterfallUrl(url: String): Boolean {
             val lower = url.trim().lowercase()
             if (lower.isBlank()) return false
@@ -703,15 +729,14 @@ class WebViewAutomationEngine(
             url: String,
             step: AutomationStep,
             museOtpCompleted: Boolean,
-            waitlistHandled: Boolean
+            waitlistHandled: Boolean,
+            inMuseOrLater: Boolean = false
         ): Boolean {
             if (!isBlockedAuthWaterfallUrl(url)) return false
-            val lower = url.trim().lowercase()
-            if (lower.contains("ab44b0da-91b7-4a80-9428-fe5f9dcd04db")) return true
-            if (lower.contains("auth.meta.ai%2fecto") || lower.contains("meta.ai%2f")) return true
-            return museOtpCompleted ||
+            return inMuseOrLater ||
+                museOtpCompleted ||
                 waitlistHandled ||
-                step.ordinal >= AutomationStep.MUSE_OTP_REDIRECT.ordinal
+                step in MUSE_AND_LATER_STEPS
         }
 
         fun isMuseOtpExpiredOrRedErrorText(lowerBody: String): Boolean {
@@ -1531,14 +1556,15 @@ class WebViewAutomationEngine(
                                 u,
                                 currentAutomationStep,
                                 hasCompletedMuseOtpInCycle,
-                                currentCycleWaitlistHandled
+                                currentCycleWaitlistHandled,
+                                currentCycleInMuseOrLater
                             )
                             val blockMetaReturn = shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) && isMetaAiDestinationUrl(u)
                             if (blockWaterfall || blockMetaReturn) {
                                 val fallbackUrl = when {
-                                    currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                                    currentCycleWaitlistHandled || currentAutomationStep in POST_WAITLIST_ACCOUNTS_CENTER_STEPS ->
                                         ACCOUNTS_CENTER_HOME_URL
-                                    currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+                                    currentCycleInMuseOrLater || currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
                                     else -> null
                                 }
                                 if (fallbackUrl != null) {
@@ -1618,13 +1644,14 @@ class WebViewAutomationEngine(
                         reqUrl,
                         currentAutomationStep,
                         hasCompletedMuseOtpInCycle,
-                        currentCycleWaitlistHandled
+                        currentCycleWaitlistHandled,
+                        currentCycleInMuseOrLater
                     )
                 ) {
                     val redirectSafeUrl = when {
-                        currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                        currentCycleWaitlistHandled || currentAutomationStep in POST_WAITLIST_ACCOUNTS_CENTER_STEPS ->
                             ACCOUNTS_CENTER_HOME_URL
-                        currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+                        currentCycleInMuseOrLater || currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
                         else -> null
                     }
                     if (redirectSafeUrl != null && view != null && !WebViewLifecycleManager.isDestroyed(view)) {
@@ -1655,13 +1682,14 @@ class WebViewAutomationEngine(
                         url.orEmpty(),
                         currentAutomationStep,
                         hasCompletedMuseOtpInCycle,
-                        currentCycleWaitlistHandled
+                        currentCycleWaitlistHandled,
+                        currentCycleInMuseOrLater
                     )
                 ) {
                     val safeRedirect = when {
-                        currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                        currentCycleWaitlistHandled || currentAutomationStep in POST_WAITLIST_ACCOUNTS_CENTER_STEPS ->
                             ACCOUNTS_CENTER_HOME_URL
-                        currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+                        currentCycleInMuseOrLater || currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
                         else -> "https://www.meta.ai/"
                     }
                     view.post {
@@ -2502,13 +2530,14 @@ class WebViewAutomationEngine(
                 url,
                 currentAutomationStep,
                 hasCompletedMuseOtpInCycle,
-                currentCycleWaitlistHandled
+                currentCycleWaitlistHandled,
+                currentCycleInMuseOrLater
             )
         ) {
             val safeTarget = when {
-                currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                currentCycleWaitlistHandled || currentAutomationStep in POST_WAITLIST_ACCOUNTS_CENTER_STEPS ->
                     ACCOUNTS_CENTER_HOME_URL
-                currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+                currentCycleInMuseOrLater || currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
                 else -> return getWebViewUrl()
             }
             if (!getWebViewUrl().lowercase().startsWith(safeTarget.lowercase())) {
@@ -6690,6 +6719,7 @@ class WebViewAutomationEngine(
                 ctx.postMuseAuthLoginCompleted = false
                 hasCompletedMuseOtpInCycle = false
                 currentCycleWaitlistHandled = false
+                currentCycleInMuseOrLater = false
                 ctx.waitlistHandled = false
                 ctx.preOtpMailIds = emptySet()
                 ctx.preOtpSnapshotTaken = false
@@ -6969,9 +6999,9 @@ class WebViewAutomationEngine(
                             !action.isNetworkIssue && action.attempt >= 2 && wvLiveUrl != null && wvLiveUrl.contains("auth.meta.com", ignoreCase = true) ->
                                 wv.loadUrl(
                                     when {
-                                        currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
-                                        currentCycleWaitlistHandled || shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                                        currentCycleWaitlistHandled || shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) || currentAutomationStep in POST_WAITLIST_ACCOUNTS_CENTER_STEPS ->
                                             ACCOUNTS_CENTER_HOME_URL
+                                        currentCycleInMuseOrLater || currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
                                         else -> "https://www.meta.ai/"
                                     }
                                 )
@@ -9325,13 +9355,13 @@ class WebViewAutomationEngine(
     ) {
         if (currentCycleWaitlistHandled ||
             shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) ||
-            currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal
+            currentAutomationStep in POST_WAITLIST_ACCOUNTS_CENTER_STEPS
         ) {
             onLog("Blocked auth.meta.com/?waterfall_id redirect — opening Accounts Center directly...", false)
             navigateAndWait(ACCOUNTS_CENTER_HOME_URL, 25L)
             return
         }
-        if (currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT) {
+        if (currentCycleInMuseOrLater || currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT) {
             onLog("Keeping flow inside Muse AI (blocking auth.meta.com/?waterfall_id redirect)...", false)
             navigateAndWait("https://muse.ai/", 100L)
             return
@@ -9360,9 +9390,9 @@ class WebViewAutomationEngine(
         }
 
         val safeDefaultUrl = when {
-            currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+            currentCycleWaitlistHandled || currentAutomationStep in POST_WAITLIST_ACCOUNTS_CENTER_STEPS ->
                 ACCOUNTS_CENTER_HOME_URL
-            currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+            currentCycleInMuseOrLater || currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
             else -> "https://www.meta.ai/"
         }
         val fallbackUrl = targetUrlAfter?.takeUnless { isBlockedAuthWaterfallUrl(it) } ?: safeDefaultUrl
@@ -11054,6 +11084,7 @@ class WebViewAutomationEngine(
         }
 
         val museUrl = "https://muse.ai/"
+        currentCycleInMuseOrLater = true
         webView?.context?.let { tempMailClient.proxyPool.syncWebViewProxyForTab(it, tabNumber - 1) }
         onLog("Redirecting from Meta OTP to Muse AI ($museUrl)...", false)
         navigateAndWait(museUrl, 130L)
