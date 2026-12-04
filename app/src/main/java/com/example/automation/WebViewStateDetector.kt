@@ -721,7 +721,11 @@ class WebViewStateDetector(
                 }
             }
 
-            if (norm.contains("confirm your account")) {
+            if (norm.contains("confirm your account") ||
+                norm.contains("by tapping confirm") ||
+                norm.contains("you'll create a meta account") ||
+                norm.contains("agree to these terms and policies")
+            ) {
                 return AutomationFlowState.META_CONFIRM_ACCOUNT
             }
             if (norm.contains("edit your meta ai details") || norm.contains("name (optional)")) {

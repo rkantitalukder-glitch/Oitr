@@ -1055,6 +1055,62 @@ class AutomationReliabilityRobolectricTest {
             )
         )
     }
+
+    @Test
+    fun `auth waterfall blocking, Meta Confirm account detection, and Muse OTP expired error detection work accurately`() {
+        val waterfallUrl = "https://auth.meta.com/?waterfall_id=12345abc&app_id=999"
+        val waitlistRedirectUrl = com.example.automation.WebViewAutomationEngine.META_CHOOSER_AUTH_REDIRECT_URL
+
+        assertTrue(com.example.automation.WebViewAutomationEngine.isBlockedAuthWaterfallUrl(waterfallUrl))
+        assertTrue(com.example.automation.WebViewAutomationEngine.isBlockedAuthWaterfallUrl(waitlistRedirectUrl))
+        assertFalse(com.example.automation.WebViewAutomationEngine.isBlockedAuthWaterfallUrl("https://accountscenter.meta.com/"))
+
+        assertFalse(
+            com.example.automation.WebViewAutomationEngine.shouldBlockAuthWaterfallNavigation(
+                url = waterfallUrl,
+                step = com.example.model.AutomationStep.OPEN_META,
+                museOtpCompleted = false,
+                waitlistHandled = false
+            )
+        )
+        assertTrue(
+            com.example.automation.WebViewAutomationEngine.shouldBlockAuthWaterfallNavigation(
+                url = waitlistRedirectUrl,
+                step = com.example.model.AutomationStep.OPEN_META,
+                museOtpCompleted = false,
+                waitlistHandled = false
+            )
+        )
+        assertTrue(
+            com.example.automation.WebViewAutomationEngine.shouldBlockAuthWaterfallNavigation(
+                url = waterfallUrl,
+                step = com.example.model.AutomationStep.MUSE_OTP_REDIRECT,
+                museOtpCompleted = false,
+                waitlistHandled = false
+            )
+        )
+        assertTrue(
+            com.example.automation.WebViewAutomationEngine.shouldBlockAuthWaterfallNavigation(
+                url = waterfallUrl,
+                step = com.example.model.AutomationStep.JOIN_WAITLIST_CHECK,
+                museOtpCompleted = false,
+                waitlistHandled = true
+            )
+        )
+
+        assertEquals(
+            AutomationFlowState.META_CONFIRM_ACCOUNT,
+            WebViewStateDetector.classifyAutomationFlowState(
+                url = "https://auth.meta.com/",
+                lowerBody = "username wren_alligator_8956 name (optional) by tapping confirm, you'll create a meta account and agree to these terms and policies. confirm"
+            )
+        )
+
+        assertTrue(com.example.automation.WebViewAutomationEngine.isMuseOtpExpiredOrRedErrorText("OTP expired. Please try again."))
+        assertTrue(com.example.automation.WebViewAutomationEngine.isMuseOtpExpiredOrRedErrorText("Your code has expired"))
+        assertTrue(com.example.automation.WebViewAutomationEngine.isMuseOtpExpiredOrRedErrorText("Invalid code entered"))
+        assertFalse(com.example.automation.WebViewAutomationEngine.isMuseOtpExpiredOrRedErrorText("Muse, AI that books reservations Sign up with your Meta Account Use another account"))
+    }
 }
 
 

@@ -255,6 +255,9 @@ class WebViewAutomationEngine(
     @Volatile
     private var hasCompletedMuseOtpInCycle: Boolean = false
 
+    @Volatile
+    private var currentCycleWaitlistHandled: Boolean = false
+
     private val proxyAuthLock = Any()
 
     private fun isUsableWebView(wv: WebView?): Boolean =
@@ -688,6 +691,63 @@ class WebViewAutomationEngine(
             return false
         }
 
+        fun isBlockedAuthWaterfallUrl(url: String): Boolean {
+            val lower = url.trim().lowercase()
+            if (lower.isBlank()) return false
+            val host = runCatching { Uri.parse(lower).host.orEmpty() }.getOrDefault("")
+            return (host == "auth.meta.com" || lower.contains("auth.meta.com")) &&
+                lower.contains("waterfall_id")
+        }
+
+        fun shouldBlockAuthWaterfallNavigation(
+            url: String,
+            step: AutomationStep,
+            museOtpCompleted: Boolean,
+            waitlistHandled: Boolean
+        ): Boolean {
+            if (!isBlockedAuthWaterfallUrl(url)) return false
+            val lower = url.trim().lowercase()
+            if (lower.contains("ab44b0da-91b7-4a80-9428-fe5f9dcd04db")) return true
+            if (lower.contains("auth.meta.ai%2fecto") || lower.contains("meta.ai%2f")) return true
+            return museOtpCompleted ||
+                waitlistHandled ||
+                step.ordinal >= AutomationStep.MUSE_OTP_REDIRECT.ordinal
+        }
+
+        fun isMuseOtpExpiredOrRedErrorText(lowerBody: String): Boolean {
+            val norm = lowerBody.lowercase()
+                .replace('\u2018', '\'')
+                .replace('\u2019', '\'')
+                .replace(Regex("\\s+"), " ")
+                .trim()
+            if (norm.isBlank()) return false
+            val phrases = listOf(
+                "otp expired",
+                "code expired",
+                "expired code",
+                "code has expired",
+                "code is expired",
+                "passcode expired",
+                "passcode has expired",
+                "verification code expired",
+                "verification code has expired",
+                "this code has expired",
+                "your code has expired",
+                "request a new code",
+                "invalid code",
+                "code is invalid",
+                "incorrect code",
+                "wrong code",
+                "does not match",
+                "invalid otp",
+                "otp is invalid",
+                "verification failed",
+                "too many incorrect",
+                "code doesn't match"
+            )
+            return phrases.any { norm.contains(it) }
+        }
+
         fun mergeCookieHeaders(cookieHeaders: List<String>): String {
             val map = LinkedHashMap<String, String>()
             for (header in cookieHeaders) {
@@ -960,6 +1020,9 @@ class WebViewAutomationEngine(
             "input[placeholder*=\"Username\" i]",
             "Choose your username",
             "Create a username",
+            "By tapping Confirm",
+            "you'll create a Meta account",
+            "agree to these terms and policies",
             "Confirm Your account",
             "Confirm your account"
         )
@@ -967,6 +1030,9 @@ class WebViewAutomationEngine(
         private val META_CONFIRM_SCREEN_TARGETS = listOf(
             "Confirm Your account",
             "Confirm your account",
+            "By tapping Confirm",
+            "you'll create a Meta account",
+            "agree to these terms and policies",
             "Confirmation"
         )
 
@@ -1041,6 +1107,65 @@ class WebViewAutomationEngine(
             if (!el || !el.focus) return;
             try { el.focus({ preventScroll: true }); } catch(e) { try { el.focus(); } catch(e2) {} }
             resetHorizontalDrift(el);
+          };
+        """
+
+        private const val JS_DETECT_MUSE_EXPIRED_OR_RED_ERROR = """
+          var detectMuseExpiredOrRedError = function(bodyText, roots) {
+            var b = (bodyText || '').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').toLowerCase();
+            var expiredOrOtpPhrases = [
+              'otp expired', 'code expired', 'expired code', 'code has expired', 'code is expired',
+              'passcode expired', 'passcode has expired', 'verification code expired', 'verification code has expired',
+              'this code has expired', 'your code has expired', 'invalid code', 'code is invalid',
+              'incorrect code', 'wrong code', 'does not match', 'doesn\'t match', 'invalid otp',
+              'otp is invalid', 'verification failed', 'too many incorrect', 'too many attempts',
+              'code has already been used', 'expired otp'
+            ];
+            for (var pi = 0; pi < expiredOrOtpPhrases.length; pi++) {
+              if (b.indexOf(expiredOrOtpPhrases[pi]) >= 0) return true;
+            }
+            var parseRgb = function(col) {
+              var m = (col || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?/i);
+              if (!m) return null;
+              var alpha = (m[4] !== undefined) ? parseFloat(m[4]) : 1;
+              if (alpha < 0.25) return null;
+              return [parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10)];
+            };
+            var isRedColor = function(rgb) {
+              if (!rgb) return false;
+              var r = rgb[0], g = rgb[1], bl = rgb[2];
+              return r >= 165 && (r - g) >= 55 && (r - bl) >= 55 && (g <= 145 || Math.abs(g - bl) <= 65);
+            };
+            var safeWords = ['use another account', 'learn more', 'privacy policy', 'terms', 'sign out', 'log out', 'cookie'];
+            var errWords = ['expired', 'invalid', 'incorrect', 'wrong', 'error', 'fail', 'unable', 'try again', 'not valid', 'too many', 'doesn\'t match', 'does not match', 'limit', 'resend'];
+            var list = (roots && roots.length) ? roots : [document];
+            for (var ri = 0; ri < list.length; ri++) {
+              var nodes = [];
+              try {
+                nodes = Array.from(list[ri].querySelectorAll('[role="alert"], [aria-live="assertive"], [aria-invalid="true"], [class*="error" i], [class*="invalid" i], [data-testid*="error" i], p, span, div, label, strong'));
+              } catch(e) {}
+              for (var ni = 0; ni < Math.min(nodes.length, 260); ni++) {
+                var el = nodes[ni];
+                if (!el || !el.isConnected) continue;
+                if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') continue;
+                var st = null;
+                try { st = window.getComputedStyle(el); } catch(e) {}
+                if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.1) continue;
+                var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                if (!rect || rect.width < 8 || rect.height < 8) continue;
+                if (el.children && el.children.length > 3) continue;
+                if (el.closest && el.closest('nav, footer, a, button, [role="button"]')) continue;
+                var txt = (el.innerText || el.textContent || '').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
+                if (txt.length < 3 || txt.length > 180) continue;
+                var isSafe = safeWords.some(function(sw) { return txt.indexOf(sw) >= 0; });
+                if (isSafe) continue;
+                var rgb = parseRgb(st.color);
+                if (isRedColor(rgb)) return true;
+                var roleAlert = el.getAttribute && (el.getAttribute('role') === 'alert' || el.getAttribute('aria-live') === 'assertive');
+                if (roleAlert && errWords.some(function(ew) { return txt.indexOf(ew) >= 0; })) return true;
+              }
+            }
+            return false;
           };
         """
 
@@ -1402,7 +1527,27 @@ class WebViewAutomationEngine(
                     private var redirected = false
                     private fun forward(u: String?) {
                         if (!redirected && !u.isNullOrBlank() && (u.startsWith("http://") || u.startsWith("https://"))) {
-                            if (shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) && isMetaAiDestinationUrl(u)) {
+                            val blockWaterfall = shouldBlockAuthWaterfallNavigation(
+                                u,
+                                currentAutomationStep,
+                                hasCompletedMuseOtpInCycle,
+                                currentCycleWaitlistHandled
+                            )
+                            val blockMetaReturn = shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) && isMetaAiDestinationUrl(u)
+                            if (blockWaterfall || blockMetaReturn) {
+                                val fallbackUrl = when {
+                                    currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                                        ACCOUNTS_CENTER_HOME_URL
+                                    currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+                                    else -> null
+                                }
+                                if (fallbackUrl != null) {
+                                    mainWv.post {
+                                        if (!WebViewLifecycleManager.isDestroyed(mainWv) && !rendererGone) {
+                                            runCatching { mainWv.loadUrl(fallbackUrl) }
+                                        }
+                                    }
+                                }
                                 WebViewLifecycleManager.destroyWebView(tempWv, emptyList())
                                 return
                             }
@@ -1469,6 +1614,32 @@ class WebViewAutomationEngine(
                 val scheme = request?.url?.scheme?.lowercase() ?: return false
                 if (scheme != "http" && scheme != "https") return true
                 if (request?.isForMainFrame == true &&
+                    shouldBlockAuthWaterfallNavigation(
+                        reqUrl,
+                        currentAutomationStep,
+                        hasCompletedMuseOtpInCycle,
+                        currentCycleWaitlistHandled
+                    )
+                ) {
+                    val redirectSafeUrl = when {
+                        currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                            ACCOUNTS_CENTER_HOME_URL
+                        currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+                        else -> null
+                    }
+                    if (redirectSafeUrl != null && view != null && !WebViewLifecycleManager.isDestroyed(view)) {
+                        val curNow = currentLoadedUrl.lowercase()
+                        if (!curNow.startsWith(redirectSafeUrl.lowercase())) {
+                            view.post {
+                                if (!WebViewLifecycleManager.isDestroyed(view) && !rendererGone) {
+                                    runCatching { view.loadUrl(redirectSafeUrl) }
+                                }
+                            }
+                        }
+                    }
+                    return true
+                }
+                if (request?.isForMainFrame == true &&
                     shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) &&
                     isMetaAiDestinationUrl(reqUrl)
                 ) {
@@ -1480,6 +1651,29 @@ class WebViewAutomationEngine(
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 if (view == null || WebViewLifecycleManager.isDestroyed(view)) return
                 val lowerUrl = url.orEmpty().lowercase()
+                if (shouldBlockAuthWaterfallNavigation(
+                        url.orEmpty(),
+                        currentAutomationStep,
+                        hasCompletedMuseOtpInCycle,
+                        currentCycleWaitlistHandled
+                    )
+                ) {
+                    val safeRedirect = when {
+                        currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                            ACCOUNTS_CENTER_HOME_URL
+                        currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+                        else -> "https://www.meta.ai/"
+                    }
+                    view.post {
+                        if (!WebViewLifecycleManager.isDestroyed(view) && !rendererGone) {
+                            runCatching {
+                                view.stopLoading()
+                                view.loadUrl(safeRedirect)
+                            }
+                        }
+                    }
+                    return
+                }
                 val staleBlankDuringHttp = lastTargetUrl.startsWith("http", ignoreCase = true) &&
                     (lowerUrl.isBlank() || lowerUrl == "about:blank" || lowerUrl.startsWith("https://localhost/"))
                 if (staleBlankDuringHttp) {
@@ -2304,6 +2498,24 @@ class WebViewAutomationEngine(
         extraHeaders: Map<String, String> = emptyMap()
     ): String {
         checkNotStopped()
+        if (shouldBlockAuthWaterfallNavigation(
+                url,
+                currentAutomationStep,
+                hasCompletedMuseOtpInCycle,
+                currentCycleWaitlistHandled
+            )
+        ) {
+            val safeTarget = when {
+                currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                    ACCOUNTS_CENTER_HOME_URL
+                currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+                else -> return getWebViewUrl()
+            }
+            if (!getWebViewUrl().lowercase().startsWith(safeTarget.lowercase())) {
+                return navigateAndWait(safeTarget, settleMs, extraHeaders)
+            }
+            return getWebViewUrl()
+        }
         if (shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) && isMetaAiDestinationUrl(url)) {
             return getWebViewUrl()
         }
@@ -4226,74 +4438,7 @@ class WebViewAutomationEngine(
         }
     }
 
-    private suspend fun performAiGlassesWarmup(onLog: (String, Boolean) -> Unit): String {
-        val entryReferer = when {
-            activeBrowserProfile.id.startsWith("edge") -> "https://www.bing.com/"
-            else -> "https://www.google.com/"
-        }
-        val warmupTargets = when ((tabNumber + browserRotationCount + consecutiveAccessDenied) % 4) {
-            0 -> listOf("https://www.meta.com/ai-glasses/")
-            1 -> listOf("https://www.meta.com/smart-glasses/")
-            2 -> listOf("https://www.meta.com/")
-            else -> listOf("https://www.meta.com/ai-glasses/shop-all/")
-        }
-        var landedReferer = "https://www.meta.com/"
-        for ((idx, warmupUrl) in warmupTargets.withIndex()) {
-            checkNotStopped()
-            onLog("[${currentDeviceLabel()}] Warming up session on Meta AI Glasses...", false)
-            val navResult = try {
-                val urlAfter = navigateAndWait(
-                    url = warmupUrl,
-                    settleMs = Random.nextLong(220L, 380L),
-                    extraHeaders = if (idx == 0) mapOf("Referer" to entryReferer) else mapOf("Referer" to "https://www.meta.com/")
-                )
-                Result.success(urlAfter)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: AccessDeniedResetException) {
-                throw e
-            } catch (e: MuseOtpRetryResetException) {
-                throw e
-            } catch (e: WatchdogTimeoutResetException) {
-                throw e
-            } catch (e: RendererRecoveredException) {
-                throw e
-            } catch (e: Throwable) {
-                Result.failure(e)
-            }
-
-            if (navResult.isSuccess) {
-                val liveUrl = navResult.getOrNull().orEmpty()
-                landedReferer = if (liveUrl.startsWith("http") && liveUrl.contains("meta.com", ignoreCase = true)) {
-                    liveUrl
-                } else {
-                    warmupUrl
-                }
-
-                // Handle Meta cookie dialog naturally if shown on AI Glasses / Meta Store
-                val cookieBtn = runCatching {
-                    waitForElement(
-                        listOf("Decline optional cookies", "Only allow essential cookies", "Allow all cookies"),
-                        320L
-                    )
-                }.getOrNull()
-                if (cookieBtn != null) {
-                    runCatching { clickElement(listOf(cookieBtn), 650L) }
-                    waitTick(Random.nextLong(140L, 260L))
-                }
-
-                // Fast natural scroll & sensor dwell so session cookies validate cleanly without delay
-                waitTick(Random.nextLong(160L, 280L))
-                runCatching { performHumanTouchScroll(scrollDown = true, distanceFraction = 0.35f, durationMs = 240L) }
-                waitTick(Random.nextLong(160L, 280L))
-                onLog("Warmup complete; entering Meta AI...", false)
-                break
-            } else if (idx == warmupTargets.lastIndex) {
-                onLog("Warmup skipped due to load error; continuing to meta.ai...", false)
-            }
-        }
-        return landedReferer
-    }
+    // AI Glasses warmup removed per workflow specification; navigate directly to Meta AI.
 
     private suspend fun tapWebViewVerifiedTarget(hit: JSONObject): Boolean {
         if (hit.optString("occludedBy") == "offscreen") return false
@@ -6544,6 +6689,7 @@ class WebViewAutomationEngine(
                 ctx.museOtpCompleted = false
                 ctx.postMuseAuthLoginCompleted = false
                 hasCompletedMuseOtpInCycle = false
+                currentCycleWaitlistHandled = false
                 ctx.waitlistHandled = false
                 ctx.preOtpMailIds = emptySet()
                 ctx.preOtpSnapshotTaken = false
@@ -6824,8 +6970,8 @@ class WebViewAutomationEngine(
                                 wv.loadUrl(
                                     when {
                                         currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
-                                        shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) -> "https://accountscenter.meta.com/"
-                                        currentAutomationStep == AutomationStep.JOIN_WAITLIST_CHECK -> META_CHOOSER_AUTH_REDIRECT_URL
+                                        currentCycleWaitlistHandled || shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                                            ACCOUNTS_CENTER_HOME_URL
                                         else -> "https://www.meta.ai/"
                                     }
                                 )
@@ -6994,13 +7140,17 @@ class WebViewAutomationEngine(
                     denialStreak = consecutiveAccessDenied
                 )
 
-                val warmupReferer = performAiGlassesWarmup(onLog)
+                val entryReferer = if (activeBrowserProfile.id.startsWith("edge")) {
+                    "https://www.bing.com/"
+                } else {
+                    "https://www.google.com/"
+                }
                 val entryUrl = if (consecutiveAccessDenied % 2 == 1) "https://meta.ai/" else "https://www.meta.ai/"
-                onLog("[${currentDeviceLabel()}] Opening $entryUrl with fresh cookies & storage...", false)
+                onLog("[${currentDeviceLabel()}] Opening $entryUrl directly with fresh cookies & storage...", false)
                 navigateAndWait(
                     entryUrl,
-                    Random.nextLong(70L, 140L),
-                    extraHeaders = mapOf("Referer" to warmupReferer)
+                    Random.nextLong(60L, 120L),
+                    extraHeaders = mapOf("Referer" to entryReferer)
                 )
                 val (limited, reason) = detectRateLimitOrBlock()
                 if (limited) throw IllegalStateException("Rate limit detected ($reason)")
@@ -7019,9 +7169,7 @@ class WebViewAutomationEngine(
                     ),
                     LONG_POLL_MS
                 ) ?: throw IllegalStateException("meta.ai Log in controls did not render")
-                waitTick(Random.nextLong(80L, 150L))
-                runCatching { performHumanTouchScroll(scrollDown = true, distanceFraction = 0.22f, durationMs = 150L) }
-                waitTick(Random.nextLong(60L, 115L))
+                waitTick(Random.nextLong(50L, 95L))
                 onLog("Loaded meta.ai ($ready ready).", false)
             }
 
@@ -7751,8 +7899,12 @@ class WebViewAutomationEngine(
             CODE_SCREEN_TARGETS +
             listOf("Continue as") +
             META_LOGGED_IN_TARGETS
-        if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
-        if (waitForElement(confirmOrNextTargets, 220L) != null) return
+        val isByTappingConfirmVisible = waitForElement(
+            listOf("By tapping Confirm", "you'll create a Meta account", "agree to these terms and policies"),
+            120L
+        ) != null
+        val hasConfirmButtonVisible = waitForElement(listOf("Confirm"), 90L) != null
+        if (isByTappingConfirmVisible || hasConfirmButtonVisible || waitForElement(confirmOrNextTargets, 220L) != null) return
 
         val triedNames = mutableSetOf<String>().apply {
             if (ctx.displayName.isNotBlank()) add(ctx.displayName)
@@ -7787,7 +7939,7 @@ class WebViewAutomationEngine(
                 }
             }
             if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
-            if (waitForElement(confirmOrNextTargets, 200L) != null) return
+            if (waitForElement(confirmOrNextTargets, 200L) != null || waitForElement(listOf("Confirm"), 90L) != null) return
             if (waitForElement(listOf("Edit your Meta AI details", "Name (Optional)"), 140L) != null &&
                 isDetailsNameInputEmpty()
             ) {
@@ -7841,11 +7993,13 @@ class WebViewAutomationEngine(
                         hasOopsErrorDialog() || detectDetailsNameNotAllowedError() ||
                         waitForElement(confirmOrNextTargets, 55L) != null
                 }
-            } else if (clickRes != null && verifyAfterClick?.optBoolean("effectDetected") != true) {
+            } else if (clickRes == null || verifyAfterClick?.optBoolean("effectDetected") != true) {
                 val fresh = measureElementCenter(clickTargets)?.takeIf {
-                    it.optBoolean("ok") && it.optBoolean("onTop", true) && it.optBoolean("enabled", true)
+                    it.optBoolean("ok") && it.optBoolean("enabled", true)
                 } ?: clickRes
-                tapWebViewVerifiedTarget(fresh)
+                if (fresh != null) {
+                    tapWebViewVerifiedTarget(fresh)
+                }
                 if (clickTry >= 2) pressEnterOnWebView()
             }
             if (hasOopsErrorDialog()) {
@@ -7876,7 +8030,7 @@ class WebViewAutomationEngine(
     private suspend fun runConfirmAccountCheckStep(onLog: (String, Boolean) -> Unit) {
         val confirmOrOtpTargets = META_CONFIRM_SCREEN_TARGETS +
             CODE_SCREEN_TARGETS +
-            listOf("Continue as") +
+            listOf("Confirm", "Continue as") +
             META_LOGGED_IN_TARGETS
         val checkDeadline = System.currentTimeMillis() + POLL_ELEMENT_MS
         var confirmOrOtpFound = false
@@ -7897,35 +8051,51 @@ class WebViewAutomationEngine(
             throw IllegalStateException("Confirm Your account or OTP screen not found")
         }
 
-        if (waitForElement(META_CONFIRM_SCREEN_TARGETS, 130L) != null &&
-            waitForElement(META_OTP_ONLY_TARGETS, 110L) == null
+        val hasConfirmPromptOrBtn = waitForElement(META_CONFIRM_SCREEN_TARGETS, 130L) != null ||
+            waitForElement(listOf("Confirm"), 100L) != null
+        if (hasConfirmPromptOrBtn &&
+            waitForElement(META_OTP_ONLY_TARGETS, 110L) == null &&
+            !isMetaOtpInputPresent()
         ) {
             val confirmBtns = listOf("Confirm", "Continue", "Send code", "Get code", "Next", "button[type=\"submit\"]")
-            for (tapTry in 1..4) {
+            for (tapTry in 1..10) {
                 checkNotStopped()
                 if (hasOopsErrorDialog()) {
                     dismissOopsErrorDialogIfPresent()
                     throw OopsErrorResetException("Oops! Something went wrong during Confirm account")
                 }
                 if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
-                if (waitForElement(META_OTP_ONLY_TARGETS + META_LOGGED_IN_TARGETS, 140L) != null) break
+                if (isMetaOtpInputPresent() ||
+                    isEditEmailInputVisible() ||
+                    isWaitlistVisible() ||
+                    waitForElement(META_OTP_ONLY_TARGETS + META_LOGGED_IN_TARGETS, 130L) != null
+                ) {
+                    break
+                }
                 if (checkSpinnerBusy(confirmBtns)?.optBoolean("busy") == true) {
                     waitWhileButtonOrDialogSpinning(confirmBtns, 5_500L) {
                         isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen() ||
-                            hasOopsErrorDialog() ||
+                            hasOopsErrorDialog() || isMetaOtpInputPresent() ||
                             waitForElement(META_OTP_ONLY_TARGETS + META_LOGGED_IN_TARGETS, 55L) != null
                     }
                     continue
                 }
-                val btn = waitForElement(confirmBtns, 160L) ?: break
-                val res = runCatching { clickElement(listOf(btn) + confirmBtns, 1200L) }.getOrNull()
+                val btn = waitForElement(confirmBtns, 180L)
+                val targetList = if (btn != null) listOf(btn) + confirmBtns else confirmBtns
+                val res = runCatching { clickElement(targetList, 1200L) }.getOrNull()
                 waitTick(200L)
                 if (hasOopsErrorDialog()) {
                     dismissOopsErrorDialogIfPresent()
                     throw OopsErrorResetException("Oops! Something went wrong after clicking Confirm")
                 }
                 if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
-                if (waitForElement(META_OTP_ONLY_TARGETS + META_LOGGED_IN_TARGETS, 220L) != null) break
+                if (isMetaOtpInputPresent() ||
+                    isEditEmailInputVisible() ||
+                    isWaitlistVisible() ||
+                    waitForElement(META_OTP_ONLY_TARGETS + META_LOGGED_IN_TARGETS, 220L) != null
+                ) {
+                    break
+                }
                 val verifyConfirm = if (res != null) {
                     evalJsJson(SmartDomEngine.buildPostClickVerifyJs(res, META_OTP_ONLY_TARGETS + META_LOGGED_IN_TARGETS))
                 } else null
@@ -7936,20 +8106,55 @@ class WebViewAutomationEngine(
                 if (confirmSpinning) {
                     waitWhileButtonOrDialogSpinning(confirmBtns, 5_500L) {
                         isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen() ||
-                            hasOopsErrorDialog() ||
+                            hasOopsErrorDialog() || isMetaOtpInputPresent() ||
                             waitForElement(META_OTP_ONLY_TARGETS + META_LOGGED_IN_TARGETS, 55L) != null
                     }
                     continue
                 }
-                val fresh = measureElementCenter(listOf(btn) + confirmBtns)?.takeIf { it.optBoolean("ok") } ?: res
+                // Always verify/retry with a native hardware tap if still on Confirm screen so clicks never miss
+                val fresh = measureElementCenter(targetList)?.takeIf {
+                    it.optBoolean("ok") && it.optDouble("cx", -1.0) > 0.0
+                } ?: res
                 if (fresh != null && tapWebViewVerifiedTarget(fresh)) {
-                    waitTick(220L)
+                    waitTick(240L)
                 }
                 if (hasOopsErrorDialog()) {
                     dismissOopsErrorDialogIfPresent()
                     throw OopsErrorResetException("Oops! Something went wrong after tapping Confirm")
                 }
-                if (tapTry >= 2) pressEnterOnWebView()
+                if (isConfirmHumanScreen() || isCaptchaChallengeActive() || isVerificationSelfieScreen()) return
+                if (isMetaOtpInputPresent() ||
+                    isEditEmailInputVisible() ||
+                    isWaitlistVisible() ||
+                    waitForElement(META_OTP_ONLY_TARGETS + META_LOGGED_IN_TARGETS, 180L) != null
+                ) {
+                    break
+                }
+                if (tapTry >= 2) {
+                    runCatching {
+                        evalJs(
+                            """
+                            (function() {
+                              var btns = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'));
+                              var c = btns.find(function(b) {
+                                var r = b.getBoundingClientRect();
+                                var t = (b.innerText || b.textContent || b.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                                return r && r.width > 12 && r.height > 12 && !b.disabled && (t === 'confirm' || t === 'continue');
+                              });
+                              if (c) {
+                                try { c.scrollIntoView({ block: 'center', behavior: 'instant' }); } catch(e) {}
+                                try { c.click(); } catch(e) {}
+                                if (c.form && typeof c.form.requestSubmit === 'function') {
+                                  try { c.form.requestSubmit(c); } catch(e) {}
+                                }
+                              }
+                            })();
+                            """.trimIndent()
+                        )
+                    }
+                    pressEnterOnWebView()
+                    waitTick(240L)
+                }
             }
         }
         onLog("Meta account created; verifying Meta OTP prompt before Muse AI...", false)
@@ -8238,6 +8443,9 @@ class WebViewAutomationEngine(
             (function() {
               var u = (window.location.href || '').toLowerCase();
               var body = ((document.body && document.body.innerText) || '').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').toLowerCase();
+              if (u.includes('muse.ai') && (body.includes('sign up with your meta account') || body.includes('sign up'))) {
+                return JSON.stringify({ matched: false });
+              }
               var isVis = function(el) {
                 if (!el || !el.isConnected) return false;
                 var cur = el;
@@ -9115,16 +9323,24 @@ class WebViewAutomationEngine(
         clearSessionFirst: Boolean = true,
         onLog: (String, Boolean) -> Unit
     ) {
-        if (shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle)) {
-            onLog("Blocked redirect to Meta AI after Muse OTP confirmation — opening Accounts Center instead.", false)
-            navigateAndWait("https://accountscenter.meta.com/", 25L)
+        if (currentCycleWaitlistHandled ||
+            shouldBlockReturnToMetaAi(hasCompletedMuseOtpInCycle) ||
+            currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal
+        ) {
+            onLog("Blocked auth.meta.com/?waterfall_id redirect — opening Accounts Center directly...", false)
+            navigateAndWait(ACCOUNTS_CENTER_HOME_URL, 25L)
             return
         }
-        onLog("Saved Meta Account chooser detected — opening Meta auth login directly...", false)
+        if (currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT) {
+            onLog("Keeping flow inside Muse AI (blocking auth.meta.com/?waterfall_id redirect)...", false)
+            navigateAndWait("https://muse.ai/", 100L)
+            return
+        }
+        onLog("Saved Meta Account chooser detected — resetting cleanly to Meta AI login...", false)
         if (clearSessionFirst) {
             wipeSessionAndCookies(loadStandbyAfterWipe = false, forceCookieWipe = multiProfileActive || allowSharedCookieWipe())
         }
-        navigateAndWait(META_CHOOSER_AUTH_REDIRECT_URL, 25L)
+        navigateAndWait("https://www.meta.ai/", 25L)
     }
 
     private suspend fun logOutChooserAndOpenMetaLogin(
@@ -9143,7 +9359,13 @@ class WebViewAutomationEngine(
             return
         }
 
-        val fallbackUrl = targetUrlAfter ?: META_CHOOSER_AUTH_REDIRECT_URL
+        val safeDefaultUrl = when {
+            currentCycleWaitlistHandled || currentAutomationStep.ordinal >= AutomationStep.JOIN_WAITLIST_CHECK.ordinal ->
+                ACCOUNTS_CENTER_HOME_URL
+            currentAutomationStep == AutomationStep.MUSE_OTP_REDIRECT -> "https://muse.ai/"
+            else -> "https://www.meta.ai/"
+        }
+        val fallbackUrl = targetUrlAfter?.takeUnless { isBlockedAuthWaterfallUrl(it) } ?: safeDefaultUrl
         onLog("Refreshing Meta login session ($fallbackUrl)...", false)
         if (targetUrlAfter == null || isMetaAccountChooserPage()) {
             wipeSessionAndCookies(loadStandbyAfterWipe = false, forceCookieWipe = multiProfileActive || allowSharedCookieWipe())
@@ -9341,7 +9563,8 @@ class WebViewAutomationEngine(
                 return t.includes('another profile') || t.includes('another account') || t.includes('switch profile') || t.includes('switch account');
               });
               var hasContBtn = btnTexts.some(function(t) { return t === 'continue' || t.startsWith('continue as '); });
-              var isChooser = (u.includes('auth.meta.com') || u.includes('meta.com') || u.includes('meta.ai')) && !hasPasswordInput && !hasEmailInput && !hasOtpInput &&
+              var isMuseMetaCard = u.includes('muse.ai') && (body.includes('sign up with your meta account') || body.includes('sign up'));
+              var isChooser = !isMuseMetaCard && (u.includes('auth.meta.com') || u.includes('meta.com') || u.includes('meta.ai')) && !hasPasswordInput && !hasEmailInput && !hasOtpInput &&
                 (body.includes('log in with your meta account') ||
                   body.includes('choose an account') ||
                   body.includes('log in to another account') ||
@@ -9591,23 +9814,23 @@ class WebViewAutomationEngine(
     private suspend fun navigateWaitlistToAccountsCenter2FaSequence(
         onLog: (String, Boolean) -> Unit
     ) {
+        currentCycleWaitlistHandled = true
         withContext(Dispatchers.Main) {
             runCatching { CookieManager.getInstance().flush() }
         }
         val cur0 = getWebViewUrl().lowercase()
-        if (cur0.contains("auth.meta.com") || cur0.contains("checkpoint")) return
         if (cur0.contains("accountscenter.meta.com") && cur0.contains("two_factor")) return
 
-        // Hop 1: Immediately open https://accountscenter.meta.com/ (< 1s)
+        // Hop 1: Immediately open https://accountscenter.meta.com/ (< 1s), strictly avoiding auth.meta.com/?waterfall_id
         if (!cur0.contains("accountscenter.meta.com")) {
             onLog("Waitlist detected — opening $ACCOUNTS_CENTER_HOME_URL immediately...", false)
             navigateAndWait(ACCOUNTS_CENTER_HOME_URL, 25L)
-            if (getWebViewUrl().contains("muse.ai", ignoreCase = true)) {
+            if (getWebViewUrl().contains("muse.ai", ignoreCase = true) || isBlockedAuthWaterfallUrl(getWebViewUrl())) {
                 onLog("Retrying direct redirect to $ACCOUNTS_CENTER_HOME_URL...", false)
                 navigateAndWait(ACCOUNTS_CENTER_HOME_URL, 25L)
             }
             val afterHop1 = getWebViewUrl().lowercase()
-            if (afterHop1.contains("auth.meta.com") || afterHop1.contains("checkpoint")) return
+            if (afterHop1.contains("checkpoint") && !isBlockedAuthWaterfallUrl(afterHop1)) return
             if (afterHop1.contains("muse.ai")) {
                 openAccountsCenterFromMetaQuestIfNeeded(ACCOUNTS_CENTER_TWO_FACTOR_URL, onLog)
                 return
@@ -9996,6 +10219,7 @@ class WebViewAutomationEngine(
             if (targetUrlAfter == null && (isQuest || isAccountsCenter || isMetaAiLoggedIn || isMuseReady)) {
                 if (isMuseReady) {
                     ctx.waitlistHandled = true
+                    currentCycleWaitlistHandled = true
                     onLog("Muse AI waitlist verified — redirecting directly to https://accountscenter.meta.com/...", false)
                     navigateAndWait("https://accountscenter.meta.com/", 25L)
                 } else {
@@ -10880,12 +11104,24 @@ class WebViewAutomationEngine(
             val hasOtpInput = museState.optBoolean("hasOtpInput")
             val hasOtpPhrase = museState.optBoolean("hasOtpPhrase")
             val hasOtpError = museState.optBoolean("hasOtpError")
+            val hasExpiredOrRedError = museState.optBoolean("hasExpiredOrRedError")
             val hasResendBtn = museState.optBoolean("hasResendBtn")
             val hasConfirmBtn = museState.optBoolean("hasConfirmBtn")
             val hasPasswordInput = museState.optBoolean("hasPasswordInput")
             val hasEmailInput = museState.optBoolean("hasEmailInput")
             val hasSignOut = museState.optBoolean("hasSignOut")
             val hasAuthTrigger = museState.optBoolean("hasAuthTrigger")
+            val isMetaSignUpCard = museState.optBoolean("isMetaSignUpCard")
+            val hasSignUpBtn = museState.optBoolean("hasSignUpBtn")
+            val hasContinueEmailBtn = museState.optBoolean("hasContinueEmailBtn")
+            val topAuthTrigger = museState.optString("topAuthTrigger", "")
+            val isBusySpinner = museState.optBoolean("isBusySpinner")
+            val scrollY = museState.optInt("scrollY", 0)
+
+            if (hasExpiredOrRedError || hasOtpError) {
+                onLog("Muse AI OTP expired or red error text detected — restarting on Meta to create a new account...", true)
+                throw MuseOtpRetryResetException("Muse AI OTP expired or red error text detected")
+            }
 
             val isPostOtpAuthChallenge = state.emailSubmitted && state.lastOtpEntered.isNotBlank() && (
                 isMetaAccountChooserPage() ||
@@ -10909,7 +11145,7 @@ class WebViewAutomationEngine(
 
             val onWaitlistNow = isWaitlistVisible()
             val onMuseReadyScreen = onWaitlistNow || isMuseLoggedInOrWaitlistOnMuseHost()
-            if ((onWaitlistNow || state.emailSubmitted) && !hasOtpInput && !hasOtpPhrase && !hasConfirmBtn && !hasEmailInput && !hasOtpError && !hasPasswordInput &&
+            if ((onWaitlistNow || state.emailSubmitted) && !hasOtpInput && !hasOtpPhrase && !hasConfirmBtn && !hasEmailInput && !hasOtpError && !hasExpiredOrRedError && !hasPasswordInput &&
                 (onMuseReadyScreen || hasSignOut || (!hasAuthTrigger && state.lastOtpEntered.isNotBlank()))
             ) {
                 hasCompletedMuseOtpInCycle = true
@@ -10934,8 +11170,9 @@ class WebViewAutomationEngine(
                 ctx.museOtpCompleted = true
                 if (onWaitlistNow || isWaitlistVisible()) {
                     ctx.waitlistHandled = true
+                    currentCycleWaitlistHandled = true
                     onLog("Join the waitlist for Muse detected — opening https://accountscenter.meta.com/ immediately...", false)
-                    navigateAndWait("https://accountscenter.meta.com/", 25L)
+                    navigateWaitlistToAccountsCenter2FaSequence(onLog)
                     return
                 }
                 if (!settledUrl.contains("muse.ai") && !settledUrl.contains("accountscenter.meta.com")) {
@@ -10947,41 +11184,84 @@ class WebViewAutomationEngine(
                 return
             }
 
-            if ((hasOtpInput || hasOtpPhrase) && hasOtpError && state.lastOtpEntered.isNotBlank() && state.otpRetryCount < 2) {
-                state.otpRetryCount++
-                onLog("Muse OTP error detected — refreshing inbox snapshot & retrying (attempt ${state.otpRetryCount})...", false)
-                state.musePreIds = runCatching {
-                    tempMailClient.getInboxMailIds(ctx.museEmail, ctx.museToken) { isStopped }.toSet()
-                }.getOrDefault(state.musePreIds)
-                state.preIdsSnapshotted = true
-                state.lastOtpEntered = ""
-                if (hasResendBtn) {
-                    runCatching { clickElement(listOf("Resend code", "Resend", "Send again", "Send new code"), 700L) }
+            if (!hasEmailInput && !hasOtpInput && !hasOtpPhrase) {
+                if (scrollY > 90 && (isMetaSignUpCard || topAuthTrigger.isNotBlank() || !hasAuthTrigger)) {
+                    evalJs("window.scrollTo(0, 0);")
+                    waitTick(80L)
+                }
+                if (isBusySpinner) {
+                    waitTick(200L)
+                    continue
+                }
+                if (hasContinueEmailBtn) {
+                    val clickRes = clickMuseTopAuthControl("email")
                     waitTick(220L)
+                    if (waitForElement(EMAIL_INPUT_SELECTORS, 120L) == null && clickRes?.optBoolean("ok") == true) {
+                        tapWebViewVerifiedTarget(clickRes)
+                    }
+                    val waitEnd = System.currentTimeMillis() + 950L
+                    while (System.currentTimeMillis() < waitEnd) {
+                        checkNotStopped()
+                        if (handleHumanVerificationAndCaptcha(AutomationStep.MUSE_OTP_REDIRECT, onStepChanged, onLog)) {
+                            state.deadline = maxOf(state.deadline, System.currentTimeMillis() + 240_000L)
+                            break
+                        }
+                        if (waitForElement(EMAIL_INPUT_SELECTORS, 45L) != null) break
+                        waitTick(140L)
+                    }
+                    continue
                 }
-                continue
-            } else if ((hasOtpInput || hasOtpPhrase) && hasOtpError && state.otpRetryCount >= 2) {
-                throw MuseOtpRetryResetException("Muse AI OTP rejected after retries — cycling credential")
-            }
-
-            if (!hasEmailInput && !hasOtpInput && !hasOtpPhrase && hasAuthTrigger) {
-                val authTargets = listOf(
-                    "Continue with email",
-                    "Sign in with email",
-                    "Use email",
-                    "Sign in",
-                    "Log in",
-                    "Login",
-                    "Sign up",
-                    "Get started"
-                )
-                val res = runCatching { clickElement(authTargets, 850L) }.getOrNull()
-                waitTick(320L)
-                if (res != null && waitForElement(EMAIL_INPUT_SELECTORS, 120L) == null) {
-                    val fresh = measureElementCenter(authTargets)?.takeIf { it.optBoolean("ok") } ?: res
-                    tapWebViewVerifiedTarget(fresh)
-                    waitTick(280L)
+                if (isMetaSignUpCard && hasSignUpBtn) {
+                    onLog("Clicking 'Sign up' on Muse Meta Account card...", false)
+                    val signUpClick = clickMuseTopAuthControl("signup")
+                    waitTick(240L)
+                    if (signUpClick?.optBoolean("ok") == true &&
+                        !isConfirmHumanScreen() &&
+                        !isCaptchaChallengeActive() &&
+                        !isWaitlistVisible() &&
+                        waitForElement(EMAIL_INPUT_SELECTORS, 55L) == null
+                    ) {
+                        val freshSignUp = measureElementCenterNoScroll(listOf("Sign up"))?.takeIf { it.optBoolean("ok") } ?: signUpClick
+                        tapWebViewVerifiedTarget(freshSignUp)
+                    }
+                    val settleDeadline = System.currentTimeMillis() + 2_400L
+                    while (System.currentTimeMillis() < settleDeadline) {
+                        checkNotStopped()
+                        if (handleHumanVerificationAndCaptcha(AutomationStep.MUSE_OTP_REDIRECT, onStepChanged, onLog)) {
+                            state.deadline = maxOf(state.deadline, System.currentTimeMillis() + 240_000L)
+                            break
+                        }
+                        if (isWaitlistVisible()) break
+                        val afterProbe = probeMuseOtpState()
+                        if (afterProbe != null && (
+                                afterProbe.optBoolean("hasExpiredOrRedError") ||
+                                    afterProbe.optBoolean("hasOtpError") ||
+                                    afterProbe.optBoolean("hasEmailInput") ||
+                                    afterProbe.optBoolean("hasOtpInput") ||
+                                    afterProbe.optBoolean("hasOtpPhrase") ||
+                                    afterProbe.optBoolean("hasSignOut")
+                                )
+                        ) {
+                            break
+                        }
+                        waitTick(180L)
+                    }
+                    continue
                 }
+                if (topAuthTrigger.isNotBlank()) {
+                    val topRes = clickMuseTopAuthControl("top")
+                    waitTick(240L)
+                    if (topRes?.optBoolean("ok") == true &&
+                        !isConfirmHumanScreen() &&
+                        !isCaptchaChallengeActive() &&
+                        waitForElement(EMAIL_INPUT_SELECTORS, 55L) == null
+                    ) {
+                        tapWebViewVerifiedTarget(topRes)
+                    }
+                    waitTick(420L)
+                    continue
+                }
+                waitTick(260L)
                 continue
             }
 
@@ -11005,26 +11285,135 @@ class WebViewAutomationEngine(
             }
 
             if (hasOtpInput || hasOtpPhrase) {
-                val done = handleMuseOtpEntryAndConfirm(ctx, state, museUrl, hasOtpInput, hasOtpPhrase, hasOtpError, onStepChanged, onLog)
+                val done = handleMuseOtpEntryAndConfirm(ctx, state, museUrl, hasOtpInput, hasOtpPhrase, hasOtpError || hasExpiredOrRedError, onStepChanged, onLog)
                 if (done) return
                 continue
             }
 
-            waitTick(85L)
+            waitTick(140L)
         }
 
         throw MuseOtpRetryResetException("Timed out completing Muse AI OTP & Human Verification")
     }
 
-    private suspend fun probeMuseOtpState(): JSONObject? = evalJsJson(
+    private suspend fun clickMuseTopAuthControl(mode: String): JSONObject? = evalJsJson(
         """
         (function() {
-          var u = (window.location.href || '').toLowerCase();
-          var body = ((document.body && document.body.innerText) || '').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').toLowerCase();
+          $JS_SCROLL_IF_NEEDED
+          var mode = '$mode';
+          var sy = window.scrollY || window.pageYOffset || 0;
+          var vv = window.visualViewport;
+          var ox = vv ? (vv.offsetLeft || 0) : 0;
+          var oy = vv ? (vv.offsetTop || 0) : 0;
+          var iw = (vv && vv.width > 0) ? vv.width : (window.innerWidth || 400);
+          var ih = (vv && vv.height > 0) ? vv.height : (window.innerHeight || 800);
+          var maxDocY = Math.max(ih * 1.55, 1300);
+          var roots = [document];
           var queryDeep = function(sel) {
             var out = [];
             var visit = function(root) {
               if (!root || typeof root.querySelectorAll !== 'function') return;
+              if (roots.indexOf(root) < 0) roots.push(root);
+              try { out.push.apply(out, Array.from(root.querySelectorAll(sel))); } catch(e) {}
+              var all = root.querySelectorAll('*');
+              for (var i = 0; i < Math.min(all.length, 280); i++) {
+                if (all[i] && all[i].shadowRoot) visit(all[i].shadowRoot);
+                if (all[i] && all[i].tagName === 'IFRAME') {
+                  try { if (all[i].contentDocument) visit(all[i].contentDocument); } catch(e) {}
+                }
+              }
+            };
+            visit(document);
+            return out;
+          };
+          var isVis = function(el) {
+            if (!el || !el.isConnected || el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            if (el.closest && el.closest('[aria-hidden="true"], [inert]')) return false;
+            var cur = el;
+            while (cur && cur.nodeType === 1) {
+              var st = window.getComputedStyle(cur);
+              if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) return false;
+              cur = cur.parentElement;
+            }
+            var r = el.getBoundingClientRect();
+            return r && r.width >= 20 && r.height >= 18;
+          };
+          var items = queryDeep('button, [role="button"], a, input[type="submit"]').filter(isVis).map(function(el) {
+            var t = (el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            var r = el.getBoundingClientRect();
+            return { el: el, t: t, r: r, docTop: r.top + sy };
+          }).filter(function(item) {
+            if (!item.t || item.docTop > maxDocY || item.docTop < -40) return false;
+            if (item.t.indexOf('use another account') >= 0 || item.t.indexOf('learn more') >= 0 ||
+                item.t.indexOf('privacy') >= 0 || item.t.indexOf('terms') >= 0 || item.t.indexOf('cookie') >= 0 ||
+                item.t.indexOf('sign out') >= 0 || item.t.indexOf('log out') >= 0) return false;
+            return true;
+          });
+          var pick = null;
+          if (mode === 'email') {
+            pick = items.find(function(x) {
+              return x.t.indexOf('continue with email') >= 0 || x.t.indexOf('sign in with email') >= 0 ||
+                x.t.indexOf('use email') >= 0 || x.t.indexOf('log in with email') >= 0;
+            });
+          } else if (mode === 'signup') {
+            pick = items.find(function(x) { return x.t === 'sign up'; }) ||
+              items.find(function(x) { return x.t.indexOf('sign up') === 0 && x.t.indexOf('meta account') < 0; }) ||
+              items.find(function(x) { return x.t === 'continue'; });
+          } else {
+            pick = items.find(function(x) {
+              return x.t.indexOf('continue with email') >= 0 || x.t.indexOf('sign in with email') >= 0 || x.t.indexOf('use email') >= 0;
+            }) || items.find(function(x) {
+              return x.t === 'sign up' || x.t === 'get started' || x.t === 'sign in' || x.t === 'log in' || x.t === 'login' || x.t === 'continue';
+            });
+          }
+          if (!pick) return JSON.stringify({ ok: false });
+          var el = pick.el;
+          var r = el.getBoundingClientRect();
+          if (r.top < 8 || r.bottom > ih - 8) {
+            scrollIfOffscreen(el);
+            r = el.getBoundingClientRect();
+          } else {
+            resetHorizontalDrift(el);
+          }
+          var doc = el.ownerDocument || document;
+          var win = doc.defaultView || window;
+          var cx = r.left + r.width / 2;
+          var cy = r.top + r.height / 2;
+          var opts = { bubbles: true, cancelable: true, composed: true, view: win, clientX: cx, clientY: cy, button: 0 };
+          try { el.focus({ preventScroll: true }); } catch(e) {}
+          try {
+            if (typeof win.Touch !== 'undefined' && typeof win.TouchEvent !== 'undefined') {
+              var tObj = new win.Touch({ identifier: 1, target: el, clientX: cx, clientY: cy, pageX: cx + win.scrollX, pageY: cy + win.scrollY });
+              el.dispatchEvent(new win.TouchEvent('touchstart', { bubbles: true, cancelable: true, composed: true, touches: [tObj], targetTouches: [tObj], changedTouches: [tObj] }));
+              el.dispatchEvent(new win.TouchEvent('touchend', { bubbles: true, cancelable: true, composed: true, touches: [], targetTouches: [], changedTouches: [tObj] }));
+            }
+          } catch(e) {}
+          try { el.dispatchEvent(new win.PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts))); } catch(e) {}
+          try { el.dispatchEvent(new win.MouseEvent('mousedown', opts)); } catch(e) {}
+          try { el.dispatchEvent(new win.PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'touch', isPrimary: true }, opts))); } catch(e) {}
+          try { el.dispatchEvent(new win.MouseEvent('mouseup', opts)); } catch(e) {}
+          try { el.click(); } catch(e) {}
+          return JSON.stringify({ ok: true, label: pick.t, cx: cx - ox, cy: cy - oy, iw: iw, ih: ih });
+        })();
+        """.trimIndent()
+    )
+
+    private suspend fun probeMuseOtpState(): JSONObject? = evalJsJson(
+        """
+        (function() {
+          $JS_DETECT_MUSE_EXPIRED_OR_RED_ERROR
+          var u = (window.location.href || '').toLowerCase();
+          var sy = Math.round(window.scrollY || window.pageYOffset || 0);
+          var vv = window.visualViewport;
+          var ih = (vv && vv.height > 0) ? vv.height : (window.innerHeight || 800);
+          var maxDocY = Math.max(ih * 1.55, 1300);
+          var body = ((document.body && document.body.innerText) || '').replace(/[\u2018\u2019]/g, "'").replace(/\s+/g, ' ').toLowerCase();
+          var roots = [document];
+          var queryDeep = function(sel) {
+            var out = [];
+            var visit = function(root) {
+              if (!root || typeof root.querySelectorAll !== 'function') return;
+              if (roots.indexOf(root) < 0) roots.push(root);
               try { out.push.apply(out, Array.from(root.querySelectorAll(sel))); } catch(e) {}
               var all = root.querySelectorAll('*');
               for (var i = 0; i < Math.min(all.length, 280); i++) {
@@ -11077,26 +11466,45 @@ class WebViewAutomationEngine(
             return !isOtpField(el) && t !== 'password' && (t === 'email' || ac === 'email' || meta.includes('email') || meta.includes('username'));
           });
           var btns = queryDeep('a, button, [role="button"], input[type="submit"]').filter(isVis);
-          var btnTexts = btns.map(function(b) {
-            return (b.innerText || b.textContent || b.value || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          var btnInfos = btns.map(function(b) {
+            var t = (b.innerText || b.textContent || b.value || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
+            var r = b.getBoundingClientRect();
+            return { t: t, docTop: r.top + sy };
           });
+          var btnTexts = btnInfos.map(function(x) { return x.t; });
+          var topBtnTexts = btnInfos.filter(function(x) { return x.docTop >= -40 && x.docTop <= maxDocY; }).map(function(x) { return x.t; });
           var hasSignOut = btnTexts.some(function(t) { return t === 'sign out' || t === 'log out' || t === 'logout'; }) ||
             body.includes('sign out') || body.includes('log out') || body.includes('my library') || body.includes('upload video');
-          var hasAuthTrigger = btnTexts.some(function(t) {
-            return t === 'sign in' || t === 'log in' || t === 'login' || t === 'sign up' || t === 'get started' ||
-              t.includes('continue with email') || t.includes('sign in with email') || t.includes('use email');
+          var isMetaSignUpCard = u.includes('muse.ai') && (
+            body.includes('sign up with your meta account') ||
+            body.includes('log in with your meta account') ||
+            body.includes('1 profile will have access to muse') ||
+            body.includes('use another account')
+          );
+          var hasSignUpBtn = topBtnTexts.some(function(t) {
+            return t === 'sign up' || (t.indexOf('sign up') === 0 && !t.includes('meta account')) || t === 'continue';
           });
+          var hasContinueEmailBtn = topBtnTexts.some(function(t) {
+            return t.includes('continue with email') || t.includes('sign in with email') || t.includes('use email') || t.includes('log in with email');
+          });
+          var topAuthTrigger = topBtnTexts.find(function(t) {
+            return t.includes('continue with email') || t.includes('sign in with email') || t.includes('use email') ||
+              t === 'sign up' || t === 'get started' || t === 'sign in' || t === 'log in' || t === 'login' || t === 'continue';
+          }) || '';
+          var hasAuthTrigger = topAuthTrigger.length > 0 || isMetaSignUpCard;
           var hasConfirmBtn = btns.some(function(b) {
             var t = (b.innerText || b.textContent || b.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
             return t === 'confirm' || t === 'verify' || t === 'use password instead';
           });
+          var isBusySpinner = queryDeep('[role="progressbar"], [aria-busy="true"], [data-visualcompletion="loading-state"], [class*="spinner" i]').some(isVis);
           var hasOtpPhrase = body.includes('enter your code') || body.includes('enter code') || body.includes('enter the code') ||
             body.includes('verification code') || body.includes('check your email') || body.includes('to confirm your account') ||
             body.includes('we emailed you') || body.includes('sent a code') || body.includes('resend code') ||
             body.includes('one-time code') || body.includes('passcode') || body.includes('6-digit') ||
             body.includes('use password instead') || body.includes('remember this device') || body.includes('otp');
-          var hasOtpError = body.includes('invalid code') || body.includes('incorrect code') ||
-            body.includes('wrong code') || body.includes('expired code') ||
+          var hasExpiredOrRedError = detectMuseExpiredOrRedError(body, roots);
+          var hasOtpError = hasExpiredOrRedError || body.includes('invalid code') || body.includes('incorrect code') ||
+            body.includes('wrong code') || body.includes('expired code') || body.includes('otp expired') ||
             body.includes('code is invalid') || body.includes('code has expired') ||
             body.includes('does not match') || body.includes('verification failed');
           var hasResendBtn = btnTexts.some(function(t) {
@@ -11104,15 +11512,22 @@ class WebViewAutomationEngine(
           });
           return JSON.stringify({
             url: u,
+            scrollY: sy,
             hasOtpInput: hasOtpInput,
             hasOtpPhrase: hasOtpPhrase,
             hasOtpError: hasOtpError,
+            hasExpiredOrRedError: hasExpiredOrRedError,
             hasResendBtn: hasResendBtn,
             hasConfirmBtn: hasConfirmBtn,
             hasPasswordInput: hasPasswordInput,
             hasEmailInput: hasEmailInput,
             hasSignOut: hasSignOut,
-            hasAuthTrigger: hasAuthTrigger
+            hasAuthTrigger: hasAuthTrigger,
+            isMetaSignUpCard: isMetaSignUpCard,
+            hasSignUpBtn: hasSignUpBtn,
+            hasContinueEmailBtn: hasContinueEmailBtn,
+            topAuthTrigger: topAuthTrigger,
+            isBusySpinner: isBusySpinner
           });
         })();
         """.trimIndent()
@@ -11222,14 +11637,15 @@ class WebViewAutomationEngine(
                   var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.placeholder || '')).toLowerCase();
                   return t === 'email' || ac === 'email' || meta.includes('email') || meta.includes('username');
                 });
-              var container = (emailEl && emailEl.closest && emailEl.closest('form, [role="dialog"], section, main')) || document;
+              if (!emailEl) return JSON.stringify({ ok: false });
+              var container = (emailEl.closest && emailEl.closest('form, [role="dialog"], section, main')) || emailEl.parentElement || document;
               var candidates = Array.from(container.querySelectorAll('button, [role="button"], input[type="submit"]'))
                 .filter(function(b) {
                   if (!isVis(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') return false;
                   var lbl = (b.innerText || b.textContent || b.value || b.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().toLowerCase();
                   if (!lbl) return false;
                   if (lbl.includes('google') || lbl.includes('apple') || lbl.includes('github') || lbl.includes('facebook') || lbl.includes('microsoft')) return false;
-                  if (lbl.includes('back') || lbl.includes('cancel') || lbl.includes('close')) return false;
+                  if (lbl.includes('back') || lbl.includes('cancel') || lbl.includes('close') || lbl.includes('use another')) return false;
                   return true;
                 });
               var target = candidates.find(function(b) { return (b.type || '').toLowerCase() === 'submit'; }) ||
@@ -11260,8 +11676,8 @@ class WebViewAutomationEngine(
         )
         var clickedSubmit = scopedSubmit?.optBoolean("ok") == true
         if (!clickedSubmit) {
-            val submitTargets = listOf("Continue", "Send code", "Get code", "Email me a code", "Sign in with email", "Sign in", "Log in", "Next", "Submit", "button[type=\"submit\"]")
-            val fallbackRes = runCatching { clickElement(submitTargets, 750L) }.getOrNull()
+            val submitTargets = listOf("Continue", "Send code", "Get code", "Email me a code", "Sign in with email", "button[type=\"submit\"]")
+            val fallbackRes = runCatching { clickElement(submitTargets, 650L) }.getOrNull()
             clickedSubmit = fallbackRes != null
         }
         if (clickedSubmit) {
@@ -11314,6 +11730,10 @@ class WebViewAutomationEngine(
         onStepChanged: (AutomationStep) -> Unit,
         onLog: (String, Boolean) -> Unit
     ): Boolean {
+        if (hasOtpError) {
+            onLog("Muse OTP expired or red error text detected — restarting on Meta to create a new account...", true)
+            throw MuseOtpRetryResetException("Muse AI OTP expired or red error text detected")
+        }
         if (!isSafeOtpTargetUrl(getWebViewUrl(), requireMuseHost = true)) {
             onLog("Left muse.ai before OTP entry — navigating back to Muse AI...", false)
             navigateAndWait(museUrl, 220L)
@@ -11324,6 +11744,11 @@ class WebViewAutomationEngine(
             val pollWindowsMs = longArrayOf(35_000L, 35_000L, 45_000L)
             for ((winIdx, winTimeoutMs) in pollWindowsMs.withIndex()) {
                 checkNotStopped()
+                val liveCheck = probeMuseOtpState()
+                if (liveCheck != null && (liveCheck.optBoolean("hasExpiredOrRedError") || liveCheck.optBoolean("hasOtpError"))) {
+                    onLog("Muse OTP expired or red error text detected — restarting on Meta to create a new account...", true)
+                    throw MuseOtpRetryResetException("Muse AI OTP expired or red error text detected")
+                }
                 stateDetector.markHeartbeat("muse_otp_poll:$winIdx")
                 onLog(
                     if (winIdx == 0) {
@@ -11342,6 +11767,12 @@ class WebViewAutomationEngine(
                     isAborted = { isStopped }
                 )
                 if (resolvedCode != null) break
+
+                val afterPollCheck = probeMuseOtpState()
+                if (afterPollCheck != null && (afterPollCheck.optBoolean("hasExpiredOrRedError") || afterPollCheck.optBoolean("hasOtpError"))) {
+                    onLog("Muse OTP expired or red error text detected — restarting on Meta to create a new account...", true)
+                    throw MuseOtpRetryResetException("Muse AI OTP expired or red error text detected")
+                }
 
                 if (winIdx < pollWindowsMs.lastIndex) {
                     val resendTargets = listOf("Resend code", "Resend", "Send again", "Send new code")
@@ -11493,10 +11924,13 @@ class WebViewAutomationEngine(
             val stCheck = evalJsJson(
                 """
                 (function() {
+                  $JS_DETECT_MUSE_EXPIRED_OR_RED_ERROR
+                  var roots = [document];
                   var queryDeep = function(sel) {
                     var out = [];
                     var visit = function(root) {
                       if (!root || typeof root.querySelectorAll !== 'function') return;
+                      if (roots.indexOf(root) < 0) roots.push(root);
                       try { out.push.apply(out, Array.from(root.querySelectorAll(sel))); } catch(e) {}
                       var all = root.querySelectorAll('*');
                       for (var i = 0; i < Math.min(all.length, 320); i++) {
@@ -11539,7 +11973,9 @@ class WebViewAutomationEngine(
                     var t = (b.innerText || b.textContent || b.value || '').replace(/\s+/g, ' ').trim().toLowerCase();
                     return t === 'confirm' || t === 'verify';
                   });
-                  var err = body.includes('invalid code') || body.includes('incorrect code') || body.includes('wrong code') || body.includes('expired code') || body.includes('does not match');
+                  var err = detectMuseExpiredOrRedError(body, roots) ||
+                    body.includes('invalid code') || body.includes('incorrect code') || body.includes('wrong code') ||
+                    body.includes('expired code') || body.includes('otp expired') || body.includes('does not match');
                   var busy = !!document.querySelector('[role="progressbar"], [aria-busy="true"]');
                   return JSON.stringify({
                     hasOtpInput: ins.length > 0,
@@ -11557,13 +11993,14 @@ class WebViewAutomationEngine(
                 (stCheck?.optBoolean("hasConfirmBtn") == true)
             otpErrorNow = stCheck?.optBoolean("hasError") == true
             confirmDisabledNow = stCheck?.optBoolean("confirmDisabled") == true && stCheck.optBoolean("busy") != true
-            if (!stillOtpVisible && !otpErrorNow) break
+            if (otpErrorNow) break
+            if (!stillOtpVisible) break
             waitTick(140L)
         }
 
-        if (otpErrorNow && state.otpRetryCount < 2) return false
         if (otpErrorNow) {
-            throw MuseOtpRetryResetException("Muse AI OTP validation failed — restarting with next credential")
+            onLog("Muse OTP expired or red error text detected — restarting on Meta to create a new account...", true)
+            throw MuseOtpRetryResetException("Muse AI OTP expired or red error text detected")
         }
         if (confirmDisabledNow && state.lastOtpEntered.isNotBlank()) {
             onLog("Muse OTP boxes not committed yet — retrying OTP entry (${state.lastOtpEntered})...", false)
@@ -11597,6 +12034,7 @@ class WebViewAutomationEngine(
             ctx.museOtpCompleted = true
             if (isWaitlistVisible()) {
                 ctx.waitlistHandled = true
+                currentCycleWaitlistHandled = true
                 onLog("Join the waitlist for Muse detected — starting immediate 1s Accounts Center 2FA hop sequence...", false)
                 navigateWaitlistToAccountsCenter2FaSequence(onLog)
                 return true
@@ -11726,6 +12164,7 @@ class WebViewAutomationEngine(
             }
             if (isMuseLoggedInOrWaitlistOnMuseHost() || isWaitlistVisible()) {
                 ctx.waitlistHandled = true
+                currentCycleWaitlistHandled = true
                 onLog("Muse AI 'Join the waitlist' detected — starting immediate 1s Accounts Center 2FA hop sequence...", false)
                 navigateWaitlistToAccountsCenter2FaSequence(onLog)
                 val postOpenUrl = getWebViewUrl().lowercase()
@@ -11751,11 +12190,33 @@ class WebViewAutomationEngine(
                     break
                 }
             }
-            waitTick(70L)
+            val musePostProbe = probeMuseOtpState()
+            if (musePostProbe != null) {
+                if (musePostProbe.optBoolean("hasExpiredOrRedError") || musePostProbe.optBoolean("hasOtpError")) {
+                    onLog("Muse OTP expired or red error text detected — restarting on Meta to create a new account...", true)
+                    throw MuseOtpRetryResetException("Muse AI OTP expired or red error text detected")
+                }
+                if (musePostProbe.optBoolean("isMetaSignUpCard") && musePostProbe.optBoolean("hasSignUpBtn")) {
+                    onLog("Captcha returned to Muse 'Sign up with your Meta Account' — clicking 'Sign up' to resume Captcha...", false)
+                    val sRes = clickMuseTopAuthControl("signup")
+                    waitTick(220L)
+                    if (sRes?.optBoolean("ok") == true &&
+                        !isConfirmHumanScreen() &&
+                        !isCaptchaChallengeActive() &&
+                        !isWaitlistVisible()
+                    ) {
+                        tapWebViewVerifiedTarget(sRes)
+                    }
+                    waitTick(250L)
+                    continue
+                }
+            }
+            waitTick(140L)
         }
 
         ctx.postMuseAuthLoginCompleted = true
         ctx.waitlistHandled = true
+        currentCycleWaitlistHandled = true
         consecutiveOopsErrors = 0
         onStepChanged(AutomationStep.JOIN_WAITLIST_CHECK)
         if (getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true)) {
@@ -11778,6 +12239,7 @@ class WebViewAutomationEngine(
                 navigateWaitlistToAccountsCenter2FaSequence(onLog)
             }
             ctx.waitlistHandled = true
+            currentCycleWaitlistHandled = true
             return
         }
 
@@ -11838,6 +12300,7 @@ class WebViewAutomationEngine(
                     runMuseOtpRedirectStep(ctx, onStepChanged, onLog)
                     if (performPostMuseAuthLoginIfNeeded(ctx, onStepChanged, onLog)) return
                     ctx.waitlistHandled = true
+                    currentCycleWaitlistHandled = true
                     consecutiveOopsErrors = 0
                     return
                 }
@@ -11851,6 +12314,7 @@ class WebViewAutomationEngine(
                 runMuseOtpRedirectStep(ctx, onStepChanged, onLog)
                 if (performPostMuseAuthLoginIfNeeded(ctx, onStepChanged, onLog)) return
                 ctx.waitlistHandled = true
+                currentCycleWaitlistHandled = true
                 consecutiveOopsErrors = 0
                 return
             }
@@ -11858,6 +12322,7 @@ class WebViewAutomationEngine(
             // Waitlist detection -> immediate 1s 3-hop sequence to Accounts Center 2FA
             if (flowState == AutomationFlowState.JOIN_WAITLIST || isJoinWaitlistText(lowerBody)) {
                 ctx.waitlistHandled = true
+                currentCycleWaitlistHandled = true
                 consecutiveOopsErrors = 0
                 onLog("Join the waitlist for Muse detected — starting immediate 1s Accounts Center 2FA hop sequence...", false)
                 navigateWaitlistToAccountsCenter2FaSequence(onLog)
@@ -11885,6 +12350,7 @@ class WebViewAutomationEngine(
                 isMetaLoggedInWithoutOtp(allowPostOtpChatPhrases = true)
             ) {
                 ctx.waitlistHandled = true
+                currentCycleWaitlistHandled = true
                 consecutiveOopsErrors = 0
                 onLog("Meta post-signup session verified — starting Stage 1 (2FA SMS Phone) -> Stage 2 (Contact Info) -> Stage 3 (Auth App 2FA) -> Stage 4 (Mail Delete)...", false)
                 return
@@ -11894,6 +12360,7 @@ class WebViewAutomationEngine(
         }
 
         ctx.waitlistHandled = true
+        currentCycleWaitlistHandled = true
         consecutiveOopsErrors = 0
         onLog("Proceeding to Stage 1 (2FA SMS Phone) -> Stage 2 (Contact Info) -> Stage 3 (Auth App 2FA) -> Stage 4 (Mail Delete)...", false)
     }
