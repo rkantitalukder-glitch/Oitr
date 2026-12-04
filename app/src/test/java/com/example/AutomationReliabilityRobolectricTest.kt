@@ -1020,6 +1020,42 @@ class AutomationReliabilityRobolectricTest {
             pool.shutdown()
         }
     }
+
+    @Test
+    fun `waitlist 1s hop URLs, Rs ojantha connect device name, and contact points state match specification`() {
+        assertEquals(
+            "https://accountscenter.meta.com/",
+            com.example.automation.WebViewAutomationEngine.ACCOUNTS_CENTER_HOME_URL
+        )
+        assertEquals(
+            "https://accountscenter.meta.com/password_and_security",
+            com.example.automation.WebViewAutomationEngine.ACCOUNTS_CENTER_PASSWORD_SECURITY_URL
+        )
+        assertEquals(
+            "https://accountscenter.meta.com/password_and_security/two_factor",
+            com.example.automation.WebViewAutomationEngine.ACCOUNTS_CENTER_TWO_FACTOR_URL
+        )
+        assertEquals(
+            "https://accountscenter.meta.com/youraccount/contact_points/",
+            com.example.automation.WebViewAutomationEngine.ACCOUNTS_CENTER_CONTACT_POINTS_URL
+        )
+        assertEquals(
+            "Rs ojantha",
+            com.example.automation.WebViewAutomationEngine.CONNECT_DEVICE_NAME
+        )
+        assertEquals(
+            1_000L,
+            com.example.automation.WebViewAutomationEngine.FAST_HOP_DELAY_MS
+        )
+        assertEquals(
+            AutomationFlowState.ACCOUNTS_CENTER_CONTACT,
+            WebViewStateDetector.classifyAutomationFlowState(
+                url = "https://accountscenter.meta.com/youraccount/contact_points/",
+                lowerBody = "contact information add new contact delete email"
+            )
+        )
+    }
 }
+
 
 

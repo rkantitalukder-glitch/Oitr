@@ -871,6 +871,14 @@ class WebViewAutomationEngine(
                     (norm.contains("muse") || norm.contains("waitlist")))
         }
 
+        internal const val ACCOUNTS_CENTER_HOME_URL = "https://accountscenter.meta.com/"
+        internal const val ACCOUNTS_CENTER_PASSWORD_SECURITY_URL = "https://accountscenter.meta.com/password_and_security"
+        internal const val ACCOUNTS_CENTER_TWO_FACTOR_URL = "https://accountscenter.meta.com/password_and_security/two_factor"
+        internal const val ACCOUNTS_CENTER_CONTACT_POINTS_URL = "https://accountscenter.meta.com/youraccount/contact_points/"
+        internal const val ACCOUNTS_CENTER_CONTACT_POINTS_FALLBACK_URL = "https://accountscenter.meta.com/personal_info/contact_points"
+        internal const val CONNECT_DEVICE_NAME = "Rs ojantha"
+        internal const val FAST_HOP_DELAY_MS = 1_000L
+
         internal fun postWaitlistStageOrder(): List<AutomationStep> = listOf(
             AutomationStep.OPEN_2FA_URL,
             AutomationStep.CLICK_GET_STARTED,
@@ -2310,6 +2318,7 @@ class WebViewAutomationEngine(
         var startMs = System.currentTimeMillis()
         var retriedLoad = 0
         var standbyRetries = 0
+        var museBounceRetries = 0
         var rebuiltStuckBlank = false
         val mergedHeaders = buildMap {
             put("Accept-Language", activeDeviceProfile.acceptLanguageHeader())
@@ -2424,6 +2433,28 @@ class WebViewAutomationEngine(
                     continue
                 }
             }
+            if (targetHost == "accountscenter.meta.com" &&
+                liveWvUrl.contains("muse.ai") &&
+                elapsed > 1_800L &&
+                museBounceRetries < 2
+            ) {
+                museBounceRetries++
+                withContext(Dispatchers.Main) {
+                    if (!isUsableWebView(curWv)) return@withContext
+                    isPageLoading = true
+                    lastLoadProgress = 5
+                    lastMainFrameError = null
+                    lastMainFrameHttpStatus = 0
+                    runCatching {
+                        curWv.stopLoading()
+                        curWv.onResume()
+                    }
+                    loadWithHeaders(curWv)
+                }
+                startMs = System.currentTimeMillis()
+                delay(160)
+                continue
+            }
             if (retriedLoad < 4 && (lastMainFrameError != null || lastMainFrameHttpStatus >= 500 || (elapsed > 14_000L && !isPageLoading && lastLoadProgress < 35))) {
                 retriedLoad++
                 withContext(Dispatchers.Main) {
@@ -2438,8 +2469,8 @@ class WebViewAutomationEngine(
                 continue
             }
             // Avoid spamming evaluateJavascript + layout recalcs across 4 tabs while initial HTML/JS is still streaming
-            if (isPageLoading && lastLoadProgress < 45 && elapsed < 900L && lastMainFrameError == null && lastMainFrameHttpStatus < 400) {
-                delay(75)
+            if (isPageLoading && lastLoadProgress < 45 && elapsed < 700L && lastMainFrameError == null && lastMainFrameHttpStatus < 400) {
+                delay(65)
                 continue
             }
             val readyInfo = evalJsJson(
@@ -2551,9 +2582,16 @@ class WebViewAutomationEngine(
                 val hasInteractive = readyInfo.optBoolean("hasInteractive", false)
                 val hasSpinner = readyInfo.optBoolean("hasSpinner", false)
                 val currentUrl = readyInfo.optString("url", "")
-                val sameUrlAsBefore = urlBefore.isNotBlank() &&
-                    currentUrl.substringBefore('?') == urlBefore.substringBefore('?') &&
-                    !urlBefore.contains(targetHost)
+                val cleanCur = currentUrl.substringBefore('?').substringBefore('#').trimEnd('/')
+                val cleanBefore = urlBefore.substringBefore('?').substringBefore('#').trimEnd('/')
+                val sameUrlAsBefore = cleanBefore.isNotBlank() &&
+                    cleanCur == cleanBefore &&
+                    !cleanBefore.contains(targetHost)
+                val sameHostTransition = cleanBefore.isNotBlank() &&
+                    targetHost.isNotBlank() &&
+                    cleanBefore.contains(targetHost) &&
+                    targetPathSeg.isNotBlank() &&
+                    !cleanBefore.contains(targetPathSeg)
                 val isAccountCenterTarget = targetHost == "accountscenter.meta.com"
                 val hostMatched = targetHost.isBlank() ||
                     currentUrl.contains(targetHost) ||
@@ -2563,8 +2601,9 @@ class WebViewAutomationEngine(
                         currentUrl.contains("auth.meta.com"))
                 val pathMatched = targetPathSeg.isBlank() ||
                     currentUrl.contains(targetPathSeg) ||
-                    (currentUrl.contains(targetHost) && !isPageLoading && elapsed > 380L) ||
-                    elapsed > 2_000L
+                    (!sameHostTransition && currentUrl.contains(targetHost) && !isPageLoading && elapsed > 600L) ||
+                    (sameHostTransition && cleanCur != cleanBefore && !isPageLoading && elapsed > 1_200L) ||
+                    elapsed > 3_500L
                 val domReadyEnough = !sameUrlAsBefore && (
                     ready ||
                         (interactive && (hasInteractive || !hasSpinner) && elapsed > 180L) ||
@@ -5982,7 +6021,7 @@ class WebViewAutomationEngine(
             (function() {
               var body = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').trim().toLowerCase();
               var isConnect = body.includes('connect device') || body.includes('name this device') || body.includes('identify each device');
-              var isOtp = body.includes('get your code') || body.includes('6-digit code generated');
+              var isOtp = body.includes('get your code from your authentication app') || body.includes('6-digit code generated');
               return JSON.stringify({ isConnect: isConnect && !isOtp });
             })();
             """.trimIndent()
@@ -5995,16 +6034,25 @@ class WebViewAutomationEngine(
         val nameSelectors = listOf(
             "input[aria-label*=\"Name\" i]",
             "input[placeholder*=\"Name\" i]",
+            "input[aria-label*=\"device\" i]",
+            "input[placeholder*=\"device\" i]",
             "input[name*=\"name\" i]",
             "input[type=\"text\"]",
             "input:not([type])"
         )
-        fillInput(nameSelectors, "Rs marketing")
-        onLog("Entered Connect device name: Rs marketing", false)
-        runCatching {
-            clickElement(listOf("Next", "Continue", "Save", "button[type=\"submit\"]"), 1800L)
+        fillInput(nameSelectors, CONNECT_DEVICE_NAME)
+        onLog("Entered Connect device name: $CONNECT_DEVICE_NAME", false)
+        waitTick(140L, adaptive = false)
+        val nextBtn = runCatching {
+            clickElement(listOf("Next", "Continue", "Save", "button[type=\"submit\"]"), 1_800L)
+        }.getOrNull()
+        waitTick(260L, adaptive = false)
+        if (nextBtn != null && isConnectDeviceScreen()) {
+            val fresh = measureElementCenter(listOf("Next", "Continue", "Save", "button[type=\"submit\"]"))
+                ?.takeIf { it.optBoolean("ok") } ?: nextBtn
+            tapWebViewVerifiedTarget(fresh)
+            waitTick(260L, adaptive = false)
         }
-        waitTick(450L)
         return true
     }
 
@@ -9540,6 +9588,56 @@ class WebViewAutomationEngine(
         }
     }
 
+    private suspend fun navigateWaitlistToAccountsCenter2FaSequence(
+        onLog: (String, Boolean) -> Unit
+    ) {
+        withContext(Dispatchers.Main) {
+            runCatching { CookieManager.getInstance().flush() }
+        }
+        val cur0 = getWebViewUrl().lowercase()
+        if (cur0.contains("auth.meta.com") || cur0.contains("checkpoint")) return
+        if (cur0.contains("accountscenter.meta.com") && cur0.contains("two_factor")) return
+
+        // Hop 1: Immediately open https://accountscenter.meta.com/ (< 1s)
+        if (!cur0.contains("accountscenter.meta.com")) {
+            onLog("Waitlist detected — opening $ACCOUNTS_CENTER_HOME_URL immediately...", false)
+            navigateAndWait(ACCOUNTS_CENTER_HOME_URL, 25L)
+            if (getWebViewUrl().contains("muse.ai", ignoreCase = true)) {
+                onLog("Retrying direct redirect to $ACCOUNTS_CENTER_HOME_URL...", false)
+                navigateAndWait(ACCOUNTS_CENTER_HOME_URL, 25L)
+            }
+            val afterHop1 = getWebViewUrl().lowercase()
+            if (afterHop1.contains("auth.meta.com") || afterHop1.contains("checkpoint")) return
+            if (afterHop1.contains("muse.ai")) {
+                openAccountsCenterFromMetaQuestIfNeeded(ACCOUNTS_CENTER_TWO_FACTOR_URL, onLog)
+                return
+            }
+        }
+
+        // Hop 2: Wait ~1s then open https://accountscenter.meta.com/password_and_security
+        val curBeforeSec = getWebViewUrl().lowercase()
+        if (curBeforeSec.contains("auth.meta.com") || curBeforeSec.contains("checkpoint")) return
+        if (!curBeforeSec.contains("password_and_security") && !curBeforeSec.contains("two_factor")) {
+            waitTick(FAST_HOP_DELAY_MS, adaptive = false)
+            onLog("Opening $ACCOUNTS_CENTER_PASSWORD_SECURITY_URL...", false)
+            navigateAndWait(ACCOUNTS_CENTER_PASSWORD_SECURITY_URL, 25L)
+        }
+
+        // Hop 3: Wait ~1s then open https://accountscenter.meta.com/password_and_security/two_factor
+        val curBefore2Fa = getWebViewUrl().lowercase()
+        if (curBefore2Fa.contains("auth.meta.com") || curBefore2Fa.contains("checkpoint")) return
+        if (!curBefore2Fa.contains("two_factor")) {
+            waitTick(FAST_HOP_DELAY_MS, adaptive = false)
+            onLog("Opening $ACCOUNTS_CENTER_TWO_FACTOR_URL...", false)
+            navigateAndWait(ACCOUNTS_CENTER_TWO_FACTOR_URL, 25L)
+        }
+
+        val curAfter3 = getWebViewUrl().lowercase()
+        if (curAfter3.contains("accountscenter.meta.com") && !curAfter3.contains("two_factor")) {
+            navigateAccountsCenterUiPath(ACCOUNTS_CENTER_TWO_FACTOR_URL, onLog)
+        }
+    }
+
     private suspend fun openAccountsCenterFromMetaQuestIfNeeded(
         targetUrl: String,
         onLog: (String, Boolean) -> Unit
@@ -9549,8 +9647,8 @@ class WebViewAutomationEngine(
         }
         val initialUrl = getWebViewUrl().lowercase()
         val tryMuseMenuOrPageAccountsCenter = suspend {
-            // Exact Muse AI flow per user video: 3-dot (...) -> General -> wait for shimmer -> Meta Account -> Login and security
-            val menuDeadline = System.currentTimeMillis() + 18_000L
+            // Fallback Muse AI menu flow: 3-dot (...) -> General -> Meta Account
+            val menuDeadline = System.currentTimeMillis() + 9_500L
             var tappedThreeDots = false
             var tappedGeneral = false
             var tappedMetaAccount = false
@@ -9616,7 +9714,6 @@ class WebViewAutomationEngine(
                       var clickables = Array.from(document.querySelectorAll('a, button, [role="button"], [role="menuitem"], [tabindex="0"], div, span'))
                         .filter(function(el) { return isVis(el) && isEnabled(el); });
 
-                      // Stage 3: "Meta Account" ("Password, security, personal details") or direct Accounts Center link
                       var metaAcCands = clickables.filter(function(el) {
                         var t = norm(el);
                         var h = (el.getAttribute('href') || '').toLowerCase();
@@ -9641,7 +9738,6 @@ class WebViewAutomationEngine(
                         return pack(metaAcCands[0], 'meta_account');
                       }
 
-                      // Shimmer guard: "< General" panel is already open with skeleton card ("Password, security, personal details" without "Meta Account")
                       var bodyLower = ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').toLowerCase();
                       var hasShimmer = !!document.querySelector('[class*="shimmer" i], [class*="skeleton" i], [data-visualcompletion="loading-state"], [aria-busy="true"]');
                       if ((bodyLower.includes('general') && bodyLower.includes('password, security, personal details') && !bodyLower.includes('meta account')) ||
@@ -9649,7 +9745,6 @@ class WebViewAutomationEngine(
                         return JSON.stringify({ stage: 'waiting_meta_shimmer' });
                       }
 
-                      // Stage 2: "General" row inside the Muse "Settings" sheet
                       var generalCands = clickables.filter(function(el) {
                         var t = norm(el);
                         var r = el.getBoundingClientRect();
@@ -9669,7 +9764,6 @@ class WebViewAutomationEngine(
                         return pack(generalCands[0], 'general');
                       }
 
-                      // Stage 1: Top-right 3-dot (...) button on Muse AI / Meta Quest menu icon
                       var dotsOrMenu = Array.from(document.querySelectorAll('button, [role="button"], a'))
                         .filter(function(el) { return isVis(el) && isEnabled(el) && isOnTop(el); })
                         .find(function(el) {
@@ -9696,7 +9790,7 @@ class WebViewAutomationEngine(
                             tappedMetaAccount = true
                             onLog("Muse menu: tapped Meta Account -> opening Accounts Center...", false)
                         }
-                        val navWaitEnd = System.currentTimeMillis() + 2_200L + deviceRamProfile.clickVerifyWaitMs
+                        val navWaitEnd = System.currentTimeMillis() + 1_800L
                         var leftMuse = false
                         while (System.currentTimeMillis() < navWaitEnd) {
                             checkNotStopped()
@@ -9705,32 +9799,30 @@ class WebViewAutomationEngine(
                                 leftMuse = true
                                 break
                             }
-                            waitTick(140L)
+                            waitTick(100L)
                         }
                         if (!leftMuse) {
                             tapWebViewVerifiedTarget(stepAction)
-                            waitTick(650L)
+                            waitTick(450L)
                         }
                     }
                     "waiting_meta_shimmer" -> {
-                        // Wait cleanly while "< General" skeleton shimmer hydrates into "Meta Account"
-                        waitTick(deviceRamProfile.shimmerWaitMs.coerceAtMost(900L))
+                        waitTick(deviceRamProfile.shimmerWaitMs.coerceAtMost(700L))
                     }
                     "general" -> {
                         if (!tappedGeneral) {
                             tappedGeneral = true
                             onLog("Muse menu: tapped General -> waiting for Meta Account...", false)
                         }
-                        // Wait patiently for shimmer/Meta Account before even considering a native tap retry
                         val metaVisible = waitForElement(
                             listOf("Meta Account", "Password, security, personal details", "Accounts Center"),
                             deviceRamProfile.shimmerWaitMs
                         ) != null
                         if (!metaVisible &&
-                            waitForElement(listOf("Help & support", "Legal & safety"), 120L) != null
+                            waitForElement(listOf("Help & support", "Legal & safety"), 100L) != null
                         ) {
                             tapWebViewVerifiedTarget(stepAction)
-                            waitTick(550L)
+                            waitTick(400L)
                         }
                     }
                     "three_dots" -> {
@@ -9740,25 +9832,24 @@ class WebViewAutomationEngine(
                         }
                         val menuOpened = waitForElement(
                             listOf("General", "Help & support", "Meta Account", "Accounts Center"),
-                            900L + deviceRamProfile.clickVerifyWaitMs
+                            800L + deviceRamProfile.clickVerifyWaitMs
                         ) != null
                         if (!menuOpened) {
                             tapWebViewVerifiedTarget(stepAction)
-                            waitTick(600L)
+                            waitTick(450L)
                         }
                     }
-                    "not_ready" -> waitTick(220L)
-                    else -> waitTick(200L)
+                    "not_ready" -> waitTick(180L)
+                    else -> waitTick(160L)
                 }
             }
         }
 
-        // When on Muse AI or "Join the waitlist for Muse", redirect immediately to https://accountscenter.meta.com/
+        // Fast direct URL sequence when coming from Muse AI / Waitlist
         if (initialUrl.contains("muse.ai") || isWaitlistVisible()) {
-            onLog("Waitlist / Muse AI detected — opening https://accountscenter.meta.com/ directly...", false)
-            navigateAndWait("https://accountscenter.meta.com/", 25L)
-            val afterDirect = getWebViewUrl().lowercase()
-            if (afterDirect.contains("muse.ai")) {
+            onLog("Waitlist / Muse AI detected — opening $ACCOUNTS_CENTER_HOME_URL directly...", false)
+            navigateAndWait(ACCOUNTS_CENTER_HOME_URL, 25L)
+            if (getWebViewUrl().contains("muse.ai", ignoreCase = true)) {
                 onLog("Direct redirect stayed on Muse AI — trying 3-dot -> General -> Meta Account fallback...", false)
                 tryMuseMenuOrPageAccountsCenter()
             }
@@ -9769,18 +9860,38 @@ class WebViewAutomationEngine(
             return
         }
 
-        if (afterMuseAcUrl.contains("accountscenter.meta.com")) {
-            navigateAccountsCenterUiPath(targetUrl, onLog)
-        }
-
-        val targetSubpath = targetUrl.substringAfter("accountscenter.meta.com", "")
-        if (!getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true) ||
-            (targetSubpath.isNotBlank() && !getWebViewUrl().contains(targetSubpath, ignoreCase = true))
-        ) {
-            val curBeforeFallback = getWebViewUrl().lowercase()
-            if (!curBeforeFallback.contains("auth.meta.com") && !curBeforeFallback.contains("checkpoint")) {
+        if (targetUrl.contains("two_factor", ignoreCase = true)) {
+            if (!afterMuseAcUrl.contains("password_and_security") && !afterMuseAcUrl.contains("two_factor")) {
+                waitTick(FAST_HOP_DELAY_MS, adaptive = false)
+                navigateAndWait(ACCOUNTS_CENTER_PASSWORD_SECURITY_URL, 25L)
+                val midUrl = getWebViewUrl().lowercase()
+                if (midUrl.contains("auth.meta.com") || midUrl.contains("checkpoint")) return
+            }
+            if (!getWebViewUrl().contains("two_factor", ignoreCase = true)) {
+                waitTick(FAST_HOP_DELAY_MS, adaptive = false)
+                navigateAndWait(ACCOUNTS_CENTER_TWO_FACTOR_URL, 25L)
+            }
+        } else {
+            // Direct navigation to targetUrl (e.g. youraccount/contact_points/) first for ~1s transition
+            val targetSubpath = targetUrl.substringAfter("accountscenter.meta.com", "")
+            if (!getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true) ||
+                (targetSubpath.isNotBlank() && !getWebViewUrl().contains(targetSubpath.trimEnd('/'), ignoreCase = true))
+            ) {
                 navigateAndWait(targetUrl, 25L)
             }
+        }
+
+        val afterDirectTarget = getWebViewUrl().lowercase()
+        if (afterDirectTarget.contains("auth.meta.com") || afterDirectTarget.contains("checkpoint")) {
+            return
+        }
+        val targetSubpath = targetUrl.substringAfter("accountscenter.meta.com", "").trimEnd('/')
+        if (afterDirectTarget.contains("accountscenter.meta.com") &&
+            targetSubpath.isNotBlank() &&
+            !afterDirectTarget.contains(targetSubpath) &&
+            !(targetSubpath.contains("contact_points") && afterDirectTarget.contains("contact_points"))
+        ) {
+            navigateAccountsCenterUiPath(targetUrl, onLog)
         }
         if (getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true) ||
             getWebViewUrl().contains("auth.meta.com", ignoreCase = true) ||
@@ -9789,24 +9900,8 @@ class WebViewAutomationEngine(
             return
         }
 
-        // If accountscenter.meta.com bounced to Meta Quest / Muse menu, retry drawer/3-dot Accounts Center link
         tryMuseMenuOrPageAccountsCenter()
-
-        if (!getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true)) {
-            val postMenuUrl = getWebViewUrl().lowercase()
-            if (!postMenuUrl.contains("auth.meta.com") && !postMenuUrl.contains("checkpoint")) {
-                onLog("Syncing Accounts Center session before opening setup...", false)
-                navigateAndWait("https://accountscenter.meta.com/", 25L)
-                if (getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true)) {
-                    navigateAccountsCenterUiPath(targetUrl, onLog)
-                }
-            }
-        }
-        if (targetSubpath.isNotBlank() &&
-            !getWebViewUrl().contains(targetSubpath, ignoreCase = true) &&
-            !getWebViewUrl().contains("auth.meta.com", ignoreCase = true) &&
-            !getWebViewUrl().contains("checkpoint", ignoreCase = true)
-        ) {
+        if (getWebViewUrl().contains("accountscenter.meta.com", ignoreCase = true)) {
             navigateAndWait(targetUrl, 25L)
         }
     }
@@ -11502,8 +11597,8 @@ class WebViewAutomationEngine(
             ctx.museOtpCompleted = true
             if (isWaitlistVisible()) {
                 ctx.waitlistHandled = true
-                onLog("Join the waitlist for Muse detected — opening https://accountscenter.meta.com/ immediately...", false)
-                navigateAndWait("https://accountscenter.meta.com/", 25L)
+                onLog("Join the waitlist for Muse detected — starting immediate 1s Accounts Center 2FA hop sequence...", false)
+                navigateWaitlistToAccountsCenter2FaSequence(onLog)
                 return true
             }
             onLog("Muse AI OTP & post-OTP Human Verification settled inside Muse AI (Meta AI redirect blocked).", false)
@@ -11631,8 +11726,8 @@ class WebViewAutomationEngine(
             }
             if (isMuseLoggedInOrWaitlistOnMuseHost() || isWaitlistVisible()) {
                 ctx.waitlistHandled = true
-                onLog("Muse AI 'Join the waitlist' detected — opening https://accountscenter.meta.com/ immediately...", false)
-                openAccountsCenterFromMetaQuestIfNeeded(twoFaTargetUrl, onLog)
+                onLog("Muse AI 'Join the waitlist' detected — starting immediate 1s Accounts Center 2FA hop sequence...", false)
+                navigateWaitlistToAccountsCenter2FaSequence(onLog)
                 val postOpenUrl = getWebViewUrl().lowercase()
                 if (postOpenUrl.contains("auth.meta.com") ||
                     postOpenUrl.contains("checkpoint") ||
@@ -11679,8 +11774,8 @@ class WebViewAutomationEngine(
                 performPostMuseAuthLoginIfNeeded(ctx, onStepChanged, onLog)
             }
             if (getWebViewUrl().contains("muse.ai", ignoreCase = true) || isWaitlistVisible()) {
-                onLog("Join the waitlist visible — redirecting immediately to https://accountscenter.meta.com/...", false)
-                navigateAndWait("https://accountscenter.meta.com/", 25L)
+                onLog("Join the waitlist visible — starting immediate 1s Accounts Center 2FA hop sequence...", false)
+                navigateWaitlistToAccountsCenter2FaSequence(onLog)
             }
             ctx.waitlistHandled = true
             return
@@ -11760,12 +11855,12 @@ class WebViewAutomationEngine(
                 return
             }
 
-            // Waitlist detection -> ZERO DELAY direct redirect to https://accountscenter.meta.com/
+            // Waitlist detection -> immediate 1s 3-hop sequence to Accounts Center 2FA
             if (flowState == AutomationFlowState.JOIN_WAITLIST || isJoinWaitlistText(lowerBody)) {
                 ctx.waitlistHandled = true
                 consecutiveOopsErrors = 0
-                onLog("Join the waitlist for Muse detected — opening https://accountscenter.meta.com/ immediately...", false)
-                navigateAndWait("https://accountscenter.meta.com/", 25L)
+                onLog("Join the waitlist for Muse detected — starting immediate 1s Accounts Center 2FA hop sequence...", false)
+                navigateWaitlistToAccountsCenter2FaSequence(onLog)
                 return
             }
 
@@ -11846,10 +11941,11 @@ class WebViewAutomationEngine(
     ) {
         when (step) {
             AutomationStep.OPEN_2FA_URL -> {
-                val twoFaUrl = "https://accountscenter.meta.com/password_and_security/two_factor"
+                val twoFaUrl = ACCOUNTS_CENTER_TWO_FACTOR_URL
                 ensureAccountsCenterClearBefore2Fa(ctx, twoFaUrl, AutomationStep.OPEN_2FA_URL, onStepChanged, onLog)
                 val curUrl = getWebViewUrl().lowercase()
                 val alreadyIn2Fa = curUrl.contains("accountscenter.meta.com") &&
+                    curUrl.contains("two_factor") &&
                     !isConfirmHumanScreen() &&
                     !isCaptchaChallengeActive() &&
                     !isVerificationSelfieScreen() &&
@@ -11858,8 +11954,12 @@ class WebViewAutomationEngine(
                         85L
                     ) != null
                 if (!alreadyIn2Fa) {
-                    onLog("Opening Accounts Center directly inside active session for phone number, 2FA & mail delete...", false)
-                    openAccountsCenterFromMetaQuestIfNeeded(twoFaUrl, onLog)
+                    onLog("Opening Accounts Center 2FA directly inside active session...", false)
+                    if (curUrl.contains("muse.ai") || isWaitlistVisible() || !curUrl.contains("accountscenter.meta.com")) {
+                        navigateWaitlistToAccountsCenter2FaSequence(onLog)
+                    } else {
+                        openAccountsCenterFromMetaQuestIfNeeded(twoFaUrl, onLog)
+                    }
                     ensureAccountsCenterClearBefore2Fa(ctx, twoFaUrl, AutomationStep.OPEN_2FA_URL, onStepChanged, onLog)
                 }
             }
@@ -12291,15 +12391,15 @@ class WebViewAutomationEngine(
                 val phoneInputSelectors = listOf("input[type=\"tel\"]", "input[name*=\"phone\" i]", "input[name*=\"mobile\" i]", "input[type=\"text\"]", "input:not([type])")
                 var redErrorRecoveryCount = 0
                 if (waitForElement(smsSentTargets, 80L) != null) {
-                    onLog("SMS/WhatsApp verification prompt active — closing dialog via Cross (X) and moving to Contact Info...", false)
-                    dismissModalWithCrossButton(onLog)
+                    onLog("SMS/WhatsApp verification prompt active — moving to Contact Info within 1s...", false)
+                    dismissModalWithCrossButton(onLog, maxAttempts = 1)
                     return
                 }
                 for (tapTry in 1..6) {
                     checkNotStopped()
                     if (waitForElement(smsSentTargets, 65L) != null) {
-                        onLog("SMS/WhatsApp OTP prompt appeared — closing dialog via Cross (X) and moving to Contact Info...", false)
-                        dismissModalWithCrossButton(onLog)
+                        onLog("SMS/WhatsApp OTP prompt appeared — moving to Contact Info within 1s...", false)
+                        dismissModalWithCrossButton(onLog, maxAttempts = 1)
                         return
                     }
                     val bodyLower = evalJsString("((document.body && document.body.innerText) || '').toLowerCase()").orEmpty()
@@ -12340,8 +12440,8 @@ class WebViewAutomationEngine(
                                     waitForElement(smsSentTargets, 55L) != null
                                 }
                             ) {
-                                onLog("SMS/WhatsApp OTP prompt appeared — closing dialog via Cross (X) and moving to Contact Info...", false)
-                                dismissModalWithCrossButton(onLog)
+                                onLog("SMS/WhatsApp OTP prompt appeared — moving to Contact Info within 1s...", false)
+                                dismissModalWithCrossButton(onLog, maxAttempts = 1)
                                 return
                             }
                             continue
@@ -12349,8 +12449,8 @@ class WebViewAutomationEngine(
                         val nextClick = runCatching { clickElement(submitList, 850L) }.getOrNull()
                         waitTick(180L)
                         if (waitForElement(smsSentTargets, 140L) != null) {
-                            onLog("SMS/WhatsApp OTP prompt appeared — closing dialog via Cross (X) and moving to Contact Info...", false)
-                            dismissModalWithCrossButton(onLog)
+                            onLog("SMS/WhatsApp OTP prompt appeared — moving to Contact Info within 1s...", false)
+                            dismissModalWithCrossButton(onLog, maxAttempts = 1)
                             return
                         }
                         val nextVerify = if (nextClick != null) {
@@ -12365,8 +12465,8 @@ class WebViewAutomationEngine(
                                     waitForElement(smsSentTargets, 55L) != null
                                 }
                             ) {
-                                onLog("SMS/WhatsApp OTP prompt appeared — closing dialog via Cross (X) and moving to Contact Info...", false)
-                                dismissModalWithCrossButton(onLog)
+                                onLog("SMS/WhatsApp OTP prompt appeared — moving to Contact Info within 1s...", false)
+                                dismissModalWithCrossButton(onLog, maxAttempts = 1)
                                 return
                             }
                         } else if (nextClick != null) {
@@ -12387,14 +12487,14 @@ class WebViewAutomationEngine(
                             }
                         }
                         if (waitForElement(smsSentTargets, 320L) != null) {
-                            onLog("SMS/WhatsApp OTP prompt appeared — closing dialog via Cross (X) and moving to Contact Info...", false)
-                            dismissModalWithCrossButton(onLog)
+                            onLog("SMS/WhatsApp OTP prompt appeared — moving to Contact Info within 1s...", false)
+                            dismissModalWithCrossButton(onLog, maxAttempts = 1)
                             return
                         }
                     } else if (!telStillPresent) {
-                        if (waitForElement(smsSentTargets, 1_800L) != null) {
-                            onLog("SMS/WhatsApp OTP prompt appeared — closing dialog via Cross (X) and moving to Contact Info...", false)
-                            dismissModalWithCrossButton(onLog)
+                        if (waitForElement(smsSentTargets, 700L) != null) {
+                            onLog("SMS/WhatsApp OTP prompt appeared — moving to Contact Info within 1s...", false)
+                            dismissModalWithCrossButton(onLog, maxAttempts = 1)
                         }
                         return
                     } else {
@@ -12407,8 +12507,11 @@ class WebViewAutomationEngine(
         }
     }
 
-    private suspend fun dismissModalWithCrossButton(onLog: (String, Boolean) -> Unit): Boolean {
-        for (attempt in 1..3) {
+    private suspend fun dismissModalWithCrossButton(
+        onLog: (String, Boolean) -> Unit,
+        maxAttempts: Int = 2
+    ): Boolean {
+        for (attempt in 1..maxAttempts.coerceAtLeast(1)) {
             checkNotStopped()
             val closeHit = evalJsJson(
                 """
@@ -12520,13 +12623,22 @@ class WebViewAutomationEngine(
     ) {
         when (step) {
             AutomationStep.OPEN_CONTACT_POINTS -> {
-                onLog("Opening Contact Info (to add phone ${ctx.phone2fa})...", false)
-                val targetUrl = "https://accountscenter.meta.com/personal_info/contact_points"
-                if (waitForElement(listOf("Enter confirmation code", "Resend code"), 60L) != null) {
-                    dismissModalWithCrossButton(onLog)
+                onLog("Opening $ACCOUNTS_CENTER_CONTACT_POINTS_URL within 1s (phone ${ctx.phone2fa})...", false)
+                val targetUrl = ACCOUNTS_CENTER_CONTACT_POINTS_URL
+                if (waitForElement(listOf("Enter confirmation code", "Resend code"), 45L) != null) {
+                    dismissModalWithCrossButton(onLog, maxAttempts = 1)
                 }
-                openAccountsCenterFromMetaQuestIfNeeded(targetUrl, onLog)
-                val uNow = getWebViewUrl().lowercase()
+                waitTick(350L, adaptive = false)
+                navigateAndWait(targetUrl, 25L)
+                var uNow = getWebViewUrl().lowercase()
+                if (!uNow.contains("contact_points") &&
+                    !uNow.contains("auth.meta.com") &&
+                    !uNow.contains("checkpoint") &&
+                    !isMetaAccountChooserPage()
+                ) {
+                    openAccountsCenterFromMetaQuestIfNeeded(targetUrl, onLog)
+                    uNow = getWebViewUrl().lowercase()
+                }
                 if (!uNow.contains("accountscenter.meta.com") || isMetaAccountChooserPage()) {
                     onLog("Contact Info requires Meta sign-in — completing login with email & password...", false)
                     runReloginAndCheckpointFlow(
@@ -12902,8 +13014,13 @@ class WebViewAutomationEngine(
             AutomationStep.SETUP_AUTH_APP_2FA -> {
                 if (ctx.twoFactorEnabled && ctx.twoFactorKey.isNotBlank()) return
                 if (!getWebViewUrl().contains("two_factor", ignoreCase = true)) {
-                    onLog("Opening Accounts Center 2FA for Authentication app...", false)
-                    openAccountsCenterFromMetaQuestIfNeeded("https://accountscenter.meta.com/password_and_security/two_factor", onLog)
+                    waitTick(FAST_HOP_DELAY_MS, adaptive = false)
+                    onLog("Opening $ACCOUNTS_CENTER_TWO_FACTOR_URL for Authentication app...", false)
+                    navigateAndWait(ACCOUNTS_CENTER_TWO_FACTOR_URL, 25L)
+                    ensureAccountsCenterClearBefore2Fa(ctx, ACCOUNTS_CENTER_TWO_FACTOR_URL, AutomationStep.SETUP_AUTH_APP_2FA, { }, onLog)
+                    if (!getWebViewUrl().contains("two_factor", ignoreCase = true)) {
+                        openAccountsCenterFromMetaQuestIfNeeded(ACCOUNTS_CENTER_TWO_FACTOR_URL, onLog)
+                    }
                 }
 
                 val otpScreenTargets = listOf(
@@ -13013,7 +13130,7 @@ class WebViewAutomationEngine(
                             clickElement(listOf("Choose a different method", "Use another method", "Try another way", "Back", "[aria-label*=\"Back\" i]"), 900L)
                         }.isSuccess
                         if (!switched) {
-                            navigateAndWait("https://accountscenter.meta.com/password_and_security/two_factor", 350L)
+                            navigateAndWait(ACCOUNTS_CENTER_TWO_FACTOR_URL, 180L)
                         }
                         waitTick(260L)
                         continue
@@ -13198,10 +13315,15 @@ class WebViewAutomationEngine(
                     if (waitForElement(doneTargets, 80L) != null) {
                         ctx.twoFactorEnabled = true
                         ctx.twoFactorConfirmed = true
-                        val finishBtn = waitForElement(listOf("Done", "Finish"), 120L)
+                        val finishBtn = waitForElement(listOf("Done", "Finish"), 140L)
                         if (finishBtn != null) {
-                            runCatching { clickElement(listOf(finishBtn), 850L) }
-                            waitTick(220L)
+                            val finishClick = runCatching { clickElement(listOf(finishBtn, "Done", "Finish"), 950L) }.getOrNull()
+                            waitTick(180L, adaptive = false)
+                            if (finishClick != null && waitForElement(listOf("Your two-factor authentication has been set up", "Done"), 70L) != null) {
+                                val fresh = measureElementCenter(listOf("Done", "Finish"))?.takeIf { it.optBoolean("ok") } ?: finishClick
+                                tapWebViewVerifiedTarget(fresh)
+                                waitTick(180L, adaptive = false)
+                            }
                         }
                         val snap = collectSessionCookiesString()
                         if (snap.isNotBlank()) ctx.capturedCookiesSnapshot = snap
@@ -13209,7 +13331,7 @@ class WebViewAutomationEngine(
                         return
                     }
 
-                    // Handle Connect device ("Name this device" -> "Rs marketing" -> Next) BEFORE OTP screen
+                    // Handle Connect device ("Name this device" -> "Rs ojantha" -> Next) BEFORE OTP screen
                     if (handleConnectDeviceIfPresent(onLog)) {
                         codeScreenSettled = false
                         waitTick(320L)
@@ -13458,7 +13580,15 @@ class WebViewAutomationEngine(
                 if (!url.contains("contact_points", ignoreCase = true) ||
                     waitForElement(listOf(ctx.email, ctx.email.lowercase()), 120L) == null
                 ) {
-                    openAccountsCenterFromMetaQuestIfNeeded("https://accountscenter.meta.com/personal_info/contact_points", onLog)
+                    waitTick(FAST_HOP_DELAY_MS, adaptive = false)
+                    onLog("Opening $ACCOUNTS_CENTER_CONTACT_POINTS_URL for Mail Delete...", false)
+                    navigateAndWait(ACCOUNTS_CENTER_CONTACT_POINTS_URL, 25L)
+                    if (!getWebViewUrl().contains("contact_points", ignoreCase = true) &&
+                        !getWebViewUrl().contains("auth.meta.com", ignoreCase = true) &&
+                        !getWebViewUrl().contains("checkpoint", ignoreCase = true)
+                    ) {
+                        openAccountsCenterFromMetaQuestIfNeeded(ACCOUNTS_CENTER_CONTACT_POINTS_URL, onLog)
+                    }
                 }
                 val emailTargets = listOf(ctx.email, ctx.email.lowercase(), "${ctx.email.substringBefore("@")}@", "@")
                 val deleteTargets = listOf("Delete email", "Delete email address", "Remove email", "Remove email address")
@@ -13499,6 +13629,9 @@ class WebViewAutomationEngine(
                     "You'll no longer be able to use this email",
                     "no longer be able to use this email",
                     "if this is the only contact info",
+                    "Enter your password",
+                    "Re-enter your password",
+                    "For your security",
                     "input[type=\"password\"]"
                 )
                 val deadline = System.currentTimeMillis() + POLL_ELEMENT_MS
@@ -13593,12 +13726,21 @@ class WebViewAutomationEngine(
                         onLog("Email deleted; Meta prompted re-authentication.", false)
                         return
                     }
-                    if (waitForElement(listOf("input[type=\"password\"]", "re-enter your password"), 70L) != null) {
+                    if (waitForElement(listOf("input[type=\"password\"]", "re-enter your password", "enter your password", "confirm your password"), 70L) != null) {
                         disabledModalSinceMs = 0L
-                        fillPasswordFieldIfVisible()
-                        runCatching { clickElement(listOf("Continue", "Next", "Submit", "button[type=\"submit\"]"), 900L) }
-                        waitTick(220L)
-                        continue
+                        if (fillPasswordFieldIfVisible()) {
+                            onLog("Auto-filled password for email deletion...", false)
+                            waitTick(110L, adaptive = false)
+                            val pwdSubmitTargets = listOf("Continue", "Next", "Submit", "Confirm", "button[type=\"submit\"]")
+                            val pwdBtn = runCatching { clickElement(pwdSubmitTargets, 950L) }.getOrNull()
+                            waitTick(200L, adaptive = false)
+                            if (pwdBtn != null && waitForElement(listOf("input[type=\"password\"]"), 60L) != null) {
+                                val fresh = measureElementCenter(pwdSubmitTargets)?.takeIf { it.optBoolean("ok") } ?: pwdBtn
+                                tapWebViewVerifiedTarget(fresh)
+                                waitTick(200L, adaptive = false)
+                            }
+                            continue
+                        }
                     }
 
                     val nowMs = System.currentTimeMillis()
@@ -13809,7 +13951,7 @@ class WebViewAutomationEngine(
                             disabledModalSinceMs = 0L
                             jsClickCount = 0
                             onLog("Delete spinner finished/stalled — verifying email removal on Contact info...", false)
-                            navigateAndWait("https://accountscenter.meta.com/personal_info/contact_points", 50L)
+                            navigateAndWait(ACCOUNTS_CENTER_CONTACT_POINTS_URL, 50L)
                             waitTick(180L)
                             val stillListed = waitForElement(listOf(ctx.email, ctx.email.lowercase()), 180L) != null
                             if (!stillListed) {
